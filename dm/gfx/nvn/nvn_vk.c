@@ -4808,6 +4808,19 @@ static nvn_hmap g_pso = {.klen = sizeof(pkey)}, g_pso_fail = {.klen = sizeof(pke
 //   values that change nothing folded together (no depth test: no writes, compare ALWAYS; no stencil test: ops KEEP / ALWAYS; unused streams: stride 0)
 typedef struct { uint8_t cull, front, topo, dt, dw, dcmp, st, pad; uint8_t sop[2][4]; uint32_t stride[16]; } sst;   // sop[face]: fail, pass, depth fail, compare
 typedef struct { pkey k; sst s; } pkey_s;
+// Where the zeros of the attributes the game left unbound are bound (in a pkey they are the attributes with bind 16): binding 16, which a driver with only the Vulkan minimum of
+//   16 vertex bindings (maxVertexInputBindings: PanVK) does not have. There they take the highest binding below 16 that no attribute of the pipeline reads, at stride 0.
+//   DM_VK_ZERO_BIND=0 keeps 16 on any driver, =1 moves them on any driver (to compare). pkey and the pipeline list are not touched: the binding is worked out from the key
+static uint32_t zero_bind(const pkey *k) {
+    static int mode = -2; if (mode == -2) { const char *e = getenv("DM_VK_ZERO_BIND"); mode = e && *e ? atoi(e) : -1; }
+    if (mode == 0 || (mode < 0 && g_props.limits.maxVertexInputBindings > 16)) return 16;
+    uint32_t used = 0; int zero = 0;
+    for (int loc = 0; loc < 32; loc++) if (k->attr[loc].used) { if (k->attr[loc].bind < 16) used |= 1u << k->attr[loc].bind; else zero = 1; }
+    if (!zero) return 16;
+    for (int b = 15; b >= 0; b--) if (!(used >> b & 1)) return (uint32_t)b;
+    RED_ONCE(166, "a pipeline reads all 16 vertex streams and has unbound attributes: their zeros stay on binding 16, which this driver does not have (maxVertexInputBindings %u)", g_props.limits.maxVertexInputBindings);
+    return 16;
+}
 // Points and lines are never culled (Vulkan culls polygons only; the dynamic path sends NONE for them, draw_), so their cull mode is folded to NONE in the key: fewer
 //   pipelines to build without extended dynamic state (fable-cpu fix 6). The prewarm folds the recorded lists the same way. DM_VK_SST_FOLD=0: kept as the game set it
 static int sst_fold_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_SST_FOLD"); v = !(e && !strcmp(e, "0")); } return v; }
@@ -5604,12 +5617,14 @@ static VkPipeline pso_make_(vprog *pr, pkey k, const sst *ss) {
     if (!g_eds && !ss) { RED_ONCE(110, "a pipeline without its draw state on a driver without extended dynamic state (vertex %s): not made", vs ? vs->key : "-"); return VK_NULL_HANDLE; }
     if (!g_clipctl && !k.depth_zero && vs && !vs->glmod) RED_ONCE(27, "GL depth mode without VK_EXT_depth_clip_control and no translated depth fallback for vertex shader %s", vs->key);
     VkVertexInputBindingDescription vb[17]; VkVertexInputAttributeDescription va[32]; VkVertexInputBindingDivisorDescriptionEXT vd[16]; uint32_t nvb = 0, nva = 0, nvd = 0; uint32_t have = 0;
+    const uint32_t zb = zero_bind(&k);   // (the binding of the zeros of unbound attributes: 16, or a free one below it)
     for (uint32_t loc = 0; loc < 32; loc++) {
         if (!k.attr[loc].used) continue;
-        va[nva++] = (VkVertexInputAttributeDescription){ loc, k.attr[loc].bind, attr_fmt_for(vs, k.depth_zero, loc, (VkFormat)k.attr[loc].fmt), k.attr[loc].bind == 16 ? 0 : k.attr[loc].off };
-        uint32_t b = k.attr[loc].bind; if (have >> b & 1) continue; have |= 1u << b;
-        vb[nvb++] = (VkVertexInputBindingDescription){ b, 0, b != 16 && k.attr[loc].inst ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX };
-        if (b != 16 && k.attr[loc].inst && k.attr[loc].div > 1) { if (g_divisor) vd[nvd++] = (VkVertexInputBindingDivisorDescriptionEXT){ b, k.attr[loc].div }; else RED_ONCE(26, "instance divisor %u needs VK_EXT_vertex_attribute_divisor", k.attr[loc].div); }
+        const int zero = k.attr[loc].bind == 16; const uint32_t b = zero ? zb : k.attr[loc].bind;
+        va[nva++] = (VkVertexInputAttributeDescription){ loc, b, attr_fmt_for(vs, k.depth_zero, loc, (VkFormat)k.attr[loc].fmt), zero ? 0 : k.attr[loc].off };
+        if (have >> b & 1) continue; have |= 1u << b;
+        vb[nvb++] = (VkVertexInputBindingDescription){ b, 0, !zero && k.attr[loc].inst ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX };
+        if (!zero && k.attr[loc].inst && k.attr[loc].div > 1) { if (g_divisor) vd[nvd++] = (VkVertexInputBindingDivisorDescriptionEXT){ b, k.attr[loc].div }; else RED_ONCE(26, "instance divisor %u needs VK_EXT_vertex_attribute_divisor", k.attr[loc].div); }
     }
     VkPipelineVertexInputDivisorStateCreateInfoEXT vds = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT, .vertexBindingDivisorCount = nvd, .pVertexBindingDivisors = vd };
     VkPipelineVertexInputStateCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, .pNext = nvd ? &vds : NULL, .vertexBindingDescriptionCount = nvb, .pVertexBindingDescriptions = vb, .vertexAttributeDescriptionCount = nva, .pVertexAttributeDescriptions = va };
@@ -5685,7 +5700,7 @@ static VkPipeline pso_make_(vprog *pr, pkey k, const sst *ss) {
         ds.depthTestEnable = ss->dt; ds.depthWriteEnable = ss->dw; ds.depthCompareOp = (VkCompareOp)ss->dcmp; ds.stencilTestEnable = ss->st;
         ds.front = (VkStencilOpState){ (VkStencilOp)ss->sop[0][0], (VkStencilOp)ss->sop[0][1], (VkStencilOp)ss->sop[0][2], (VkCompareOp)ss->sop[0][3], 0, 0, 0 };
         ds.back = (VkStencilOpState){ (VkStencilOp)ss->sop[1][0], (VkStencilOp)ss->sop[1][1], (VkStencilOp)ss->sop[1][2], (VkCompareOp)ss->sop[1][3], 0, 0, 0 };
-        for (uint32_t i = 0; i < nvb; i++) vb[i].stride = vb[i].binding < 16 ? ss->stride[vb[i].binding] : 0;
+        for (uint32_t i = 0; i < nvb; i++) vb[i].stride = vb[i].binding < 16 && vb[i].binding != zb ? ss->stride[vb[i].binding] : 0;
     }
     VkPipelineDynamicStateCreateInfo dy = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = nd, .pDynamicStates = dyn };
     VkPipelineRenderingCreateInfo rci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = ncb, .pColorAttachmentFormats = cf,
@@ -5716,7 +5731,8 @@ static VkPipeline pso_make_(vprog *pr, pkey k, const sst *ss) {
     if (r) { VLOG("[RED] graphics pipeline (vertex %s fragment %s) failed: %d", vs->key, fs ? fs->key : "-", r); return VK_NULL_HANDLE; }
     return p;
 }
-// vbm: the vertex bindings the pipeline reads (bit 16: the zeros of unbound attributes), so the draw binds and looks up only those
+// vbm: the vertex bindings the pipeline reads, so the draw binds and looks up only those (bits 0 to 16), and in bits 24 to 28 the binding that holds the zeros of its unbound
+//   attributes (zero_bind: 16, or a free one below it where the driver has only 16 bindings)
 static VkPipeline pso_get(vprog *pr, VkPrimitiveTopology topo, uint32_t *vbm) {
     vshader *vs = pr->sh[0], *fs = pr->sh[1];
     pkey k; memset(&k, 0, sizeof k);
@@ -5736,7 +5752,7 @@ static VkPipeline pso_get(vprog *pr, VkPrimitiveTopology topo, uint32_t *vbm) {
             RED_ONCE(25, "vertex attribute format %#x not mapped", S.attr[loc].fmt); }
         k.attr[loc].fmt = vin[i].sclass == 1 ? VK_FORMAT_R32G32B32A32_UINT : vin[i].sclass == 2 ? VK_FORMAT_R32G32B32A32_SINT : VK_FORMAT_R32G32B32A32_SFLOAT; k.attr[loc].bind = 16;   // unbound: reads 0
     }
-    { uint32_t m = 0; for (int loc = 0; loc < 32; loc++) if (k.attr[loc].used) m |= 1u << k.attr[loc].bind; *vbm = m; }
+    { const uint32_t zb = zero_bind(&k); uint32_t m = 0; for (int loc = 0; loc < 32; loc++) if (k.attr[loc].used) m |= 1u << (k.attr[loc].bind == 16 ? zb : k.attr[loc].bind); *vbm = m | zb << 24; }
     if (!g_eds) {   // the state draw_ sets per draw where the driver lets it, as the same values (and the same rules: depth / stencil only with such an attachment)
         sst s; memset(&s, 0, sizeof s);
         s.cull = (uint8_t)(S.poly.cull == NVN_FACE_FRONT ? VK_CULL_MODE_FRONT_BIT : S.poly.cull == NVN_FACE_BACK ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE);
@@ -6221,6 +6237,7 @@ static void draw_(const p_draw *dw, const p_draw_idx *di, uint64_t *mark) {
     if (tfcap && g_tf_pts > 0) topo = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;   // (a capture as points: one per vertex, tf_points.h)
     uint64_t pp1 = mark ? mono_ns() : 0;
     uint32_t vbm = 0; VkPipeline p = pso_get(pr, topo, &vbm); if (!p) return;
+    const int zb_ = (int)(vbm >> 24 & 31);   // (the binding that holds the zeros of unbound attributes: 16, or a free one below it, zero_bind)
     if (mark) { g_vp_pass += pp1 - pp0; g_vp_pso += mono_ns() - pp1; }   // (DM_VK_PROF: the "pass + pipeline" stage split)
     if (TD_TRACE) VLOG("[trace] draw vs %s fs %s blend_en %#x", pr->sh[0] ? pr->sh[0]->key : "-", pr->sh[1] ? pr->sh[1]->key : "-", (unsigned)S.color.blend_en);
     VkCommandBuffer cb = CB(); if (mark) mark[1] = mono_ns();
@@ -6290,18 +6307,20 @@ static void draw_(const p_draw *dw, const p_draw_idx *di, uint64_t *mark) {
         if (S.vbuf[s_].address && pool_buf(S.vbuf[s_].address, 1, &b, &o, NULL)) { vb[s_] = b; vo[s_] = o; } else { vb[s_] = g_zero_buf; vo[s_] = 0; }
         vs_[s_] = S.stream[s_].stride; }
     vb[16] = g_zero_buf; vo[16] = 0; vs_[16] = 0;
-    if (g_eds) vkCmdBindVertexBuffers2(cb, 0, 17, vb, vo, NULL, vs_);
-    else vkCmdBindVertexBuffers(cb, 0, 17, vb, vo);   // (the strides are in the pipeline: sst)
-    g_sh_sent += cnt; if (cnt) { g_sh_vb_all += 17; g_sh_vb_sent += 17; }
+    if (zb_ < 16 && (vbm >> zb_ & 1)) { vb[zb_] = g_zero_buf; vo[zb_] = 0; vs_[zb_] = 0; }   // (the zeros on a free binding: this driver has 16)
+    const uint32_t nbind_ = (g_props.limits.maxVertexInputBindings > 16 || (zb_ == 16 && (vbm >> 16 & 1))) ? 17 : 16;   // (a 17th binding only where the driver has one, or the pipeline reads it)
+    if (g_eds) vkCmdBindVertexBuffers2(cb, 0, nbind_, vb, vo, NULL, vs_);
+    else vkCmdBindVertexBuffers(cb, 0, nbind_, vb, vo);   // (the strides are in the pipeline: sst)
+    g_sh_sent += cnt; if (cnt) { g_sh_vb_all += nbind_; g_sh_vb_sent += nbind_; }
     } else {   // only the bindings the pipeline reads (vbm, from pso_get), looked up under one lock, and bound only where they changed: one call over the changed span
     VkBuffer vb[17]; VkDeviceSize vo[17], vs_[17]; uint32_t chg = 0;
-    for (int b = 0; b < 16; b++) if ((vbm >> b & 1) && S.vbuf[b].address) GOLDEN_MEM(S.vbuf[b].address, 1);   // (as pool_buf notes them for a golden recording)
+    for (int b = 0; b < 16; b++) if ((vbm >> b & 1) && b != zb_ && S.vbuf[b].address) GOLDEN_MEM(S.vbuf[b].address, 1);   // (as pool_buf notes them for a golden recording)
     pthread_mutex_lock(&g_mu);
     for (int b = 0; b < 17; b++) { if (!(vbm >> b & 1)) continue;
-        int i = b < 16 && S.vbuf[b].address ? pool_find(S.vbuf[b].address, 1) : -1;
+        int i = b < 16 && b != zb_ && S.vbuf[b].address ? pool_find(S.vbuf[b].address, 1) : -1;
         if (i >= 0) pool_use_locked(i);   // (backed now if the GPU never read it as a buffer: as pool_buf does)
         if (i >= 0) { vb[b] = g_pools[i].buf; vo[b] = S.vbuf[b].address - g_pools[i].base; } else { vb[b] = g_zero_buf; vo[b] = 0; }
-        vs_[b] = b < 16 ? S.stream[b].stride : 0; }
+        vs_[b] = b < 16 && b != zb_ ? S.stream[b].stride : 0; }
     pthread_mutex_unlock(&g_mu);
     for (int b = 0; b < 17; b++) if (vbm >> b & 1) { g_sh_vb_all++;
         if (!(SH.vb_have >> b & 1) || SH.vb[b] != vb[b] || SH.vo[b] != vo[b] || (g_eds && SH.vs[b] != vs_[b])) chg |= 1u << b; }
