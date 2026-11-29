@@ -3569,7 +3569,11 @@ static VkImageView tex_view_for_(int tid, const spv_res *r, int storage, const c
     if (k == 4 && !x->is3d) { RED_ONCE(12, "shader declares 3D, texture ID %d is not 3D: falling back to 2D", tid); k = 0; vt = VK_IMAGE_VIEW_TYPE_2D; }
     if (k != 4 && x->is3d) { RED_ONCE(13, "shader declares a 2D-family image, texture ID %d is 3D: falling back to 3D", tid); k = 4; vt = VK_IMAGE_VIEW_TYPE_3D; }
     if (k == 5 ? x->samples <= 1 : x->samples > 1) { RED_ONCE(14, "multisample mismatch for texture ID %d (shader ms %d, texture %u samples)", tid, k == 5, x->samples); return VK_NULL_HANDLE; }
-    if (k == 0 || k == 5) ns = 1;
+    // System driver / Eden tolerate dimension mismatches (shader declares 2D but texture has 6 layers, etc.).
+    // PanVK is strict: fallback to texture's actual layout instead of failing or forcing 1 layer.
+    if (k == 0 && x->layers >= 6 && x->cube_ok) { RED_ONCE(12, "shader declares 2D, texture ID %d has 6 layers and is cube-compatible: using cube view", tid); k = 2; vt = VK_IMAGE_VIEW_TYPE_CUBE; ns = 6; }
+    else if (k == 0 && x->layers > 1) { RED_ONCE(12, "shader declares 2D, texture ID %d has %u layers: using 2D array view", tid, x->layers); k = 1; vt = VK_IMAGE_VIEW_TYPE_2D_ARRAY; }
+    else if (k == 0 || k == 5) ns = 1;
     // a cube view's layer count can be in cubes, not faces: Shield's environment cube is registered as 1 layer of a 6-face texture (read as 0, its water lost the
     // reflections and turned flat blue)
     if ((k == 2 || k == 3) && x->cube_ok && ns < 6 && x->layers - s0 >= 6) { uint32_t nc = ns ? ns : 1;
