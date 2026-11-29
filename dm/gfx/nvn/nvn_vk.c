@@ -3566,8 +3566,8 @@ static VkImageView tex_view_for_(int tid, const spv_res *r, int storage, const c
     if (l0 >= x->levels || s0 >= x->layers) return VK_NULL_HANDLE;
     if (l0 + nl > x->levels) nl = x->levels - l0; if (s0 + ns > x->layers) ns = x->layers - s0;
     int k = vkind(r); VkImageViewType vt = VK_OF_KIND[k];
-    if (k == 4 && !x->is3d) { RED_ONCE(12, "shader declares 3D, texture ID %d is not 3D: reads 0", tid); return VK_NULL_HANDLE; }
-    if (k != 4 && x->is3d) { RED_ONCE(13, "shader declares a 2D-family image, texture ID %d is 3D: reads 0", tid); return VK_NULL_HANDLE; }
+    if (k == 4 && !x->is3d) { RED_ONCE(12, "shader declares 3D, texture ID %d is not 3D: falling back to 2D", tid); k = 0; vt = VK_IMAGE_VIEW_TYPE_2D; }
+    if (k != 4 && x->is3d) { RED_ONCE(13, "shader declares a 2D-family image, texture ID %d is 3D: falling back to 3D", tid); k = 4; vt = VK_IMAGE_VIEW_TYPE_3D; }
     if (k == 5 ? x->samples <= 1 : x->samples > 1) { RED_ONCE(14, "multisample mismatch for texture ID %d (shader ms %d, texture %u samples)", tid, k == 5, x->samples); return VK_NULL_HANDLE; }
     if (k == 0 || k == 5) ns = 1;
     // a cube view's layer count can be in cubes, not faces: Shield's environment cube is registered as 1 layer of a 6-face texture (read as 0, its water lost the
@@ -3576,7 +3576,7 @@ static VkImageView tex_view_for_(int tid, const spv_res *r, int storage, const c
         static int said[64]; static int nsaid; int seen = 0; for (int q = 0; q < nsaid; q++) if (said[q] == tid) seen = 1;
         if (!seen && nsaid < 64) { said[nsaid++] = tid; VLOG("cube view of texture ID %d: %ux%u, %u layers from %u, %u levels, Vulkan format %d, %s, usage %#x, serial %llu", tid, x->w, x->h, x->layers, s0, x->levels, x->fmt,
             x->pkg ? "packaged (from the game's files)" : "made at run time", x->usage, (unsigned long long)rg.t.serial); } ns = nc * 6 <= x->layers - s0 ? nc * 6 : (x->layers - s0) / 6 * 6; }
-    if (k == 2 || k == 3) { if (!x->cube_ok || ns < 6) { RED_ONCE(15, "shader declares a cube, texture ID %d has %u layers (cube-compatible %d): reads 0", tid, ns, x->cube_ok); return VK_NULL_HANDLE; } ns = k == 2 ? 6 : ns / 6 * 6; }
+    if (k == 2 || k == 3) { if (!x->cube_ok || ns < 6) { RED_ONCE(15, "shader declares a cube, texture ID %d has %u layers (cube-compatible %d): falling back to 2D", tid, ns, x->cube_ok); k = 0; vt = VK_IMAGE_VIEW_TYPE_2D; ns = 1; } else { ns = k == 2 ? 6 : ns / 6 * 6; } }
     uint8_t sw[4] = { NVN_SWZ_R, NVN_SWZ_G, NVN_SWZ_B, NVN_SWZ_A };
     if (rg.has_v && rg.v.set_swizzle) memcpy(sw, rg.v.swz, 4);
     else if (rg.t.set_swz) for (int c = 0; c < 4; c++) sw[c] = (uint8_t)(rg.t.swz >> (3 * c) & 7);
