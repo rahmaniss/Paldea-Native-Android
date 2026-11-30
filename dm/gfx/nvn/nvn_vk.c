@@ -2996,26 +2996,45 @@ static vtex *tex_new(const tex_t *t, int pkg) {
     return x;
 }
 static VkImageView view_get(vtex *t, VkImageViewType vt, VkFormat fmt, uint32_t lvl, uint32_t nlvl, uint32_t lay, uint32_t nlay, const uint8_t sw[4], VkImageAspectFlags aspect) {
-    fmt = b10_view_fmt(t, fmt, B10V_SAMPLED, NULL); if (!fmt) return VK_NULL_HANDLE;   // (DM_VK_B10_AS_RGBA16: no view across texel sizes; the callers map first, with the use)
+    fmt = b10_view_fmt(t, fmt, B10V_SAMPLED, NULL); if (!fmt) return VK_NULL_HANDLE;
     if (t->fixed_fmt && fmt != t->fmt && fmt != t->twin) { RED_ONCE(73, "a view in format %d of an image whose formats are fixed to %d / %d: viewed in its own format (DM_VK_NO_FMT_LIST=1 to compare)", fmt, t->fmt, t->twin); fmt = t->fmt; }
-    vview_key k = { (uint32_t)fmt, (uint32_t)vt, lvl, nlvl, lay, nlay, (uint32_t)sw[0] | (uint32_t)sw[1] << 8 | (uint32_t)sw[2] << 16 | (uint32_t)sw[3] << 24, (uint32_t)aspect };
-    pthread_mutex_lock(&t->vmu);
-    for (int i = 0; i < t->nviews; i++) if (!memcmp(&t->views[i].k, &k, sizeof k)) { VkImageView v = t->views[i].v; pthread_mutex_unlock(&t->vmu); return v; }
-    VkImageViewUsageCreateInfo uci = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, .usage = t->usage };
-    if (t->is3d && (vt == VK_IMAGE_VIEW_TYPE_2D || vt == VK_IMAGE_VIEW_TYPE_2D_ARRAY)) uci.usage &= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;   // a 2D(-array) view of a 3D image is for rendering only
-    // a view in a format whose features lack some of the image's usages (sRGB views of a storage image): the view only gets what its format supports
-    if (fmt != t->fmt) { VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(g_pd, fmt, &fp); VkFormatFeatureFlags ff = fp.optimalTilingFeatures;
-        if (!(ff & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) uci.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
-        if (!(ff & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) uci.usage &= ~VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-        if (!(ff & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) uci.usage &= ~VK_IMAGE_USAGE_SAMPLED_BIT; }
-    VkImageViewCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .pNext = &uci, .image = t->img, .viewType = vt, .format = fmt,
-        .components = { (VkComponentSwizzle)sw[0], (VkComponentSwizzle)sw[1], (VkComponentSwizzle)sw[2], (VkComponentSwizzle)sw[3] },
-        .subresourceRange = { aspect, lvl, nlvl, lay, nlay } };
-    VkImageView v = VK_NULL_HANDLE; VkResult r = vkCreateImageView(g_dev, &ci, NULL, &v);
-    if (r) { RED_ONCE(4, "vkCreateImageView type %d format %d (image format %d %ux%ux%u layers %u) levels %u+%u layers %u+%u failed: %d", vt, fmt, t->fmt, t->w, t->h, t->d, t->layers, lvl, nlvl, lay, nlay, r); v = VK_NULL_HANDLE; }
-    else { t->views = realloc(t->views, (t->nviews + 1) * sizeof *t->views); t->views[t->nviews++] = (vview){k, v}; }
-    pthread_mutex_unlock(&t->vmu);
-    return v;
+    // Try the requested view type first; on failure, fall back to compatible types (system driver behavior)
+    static const VkImageViewType fallback_chain[6][4] = {
+        { VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_IMAGE_VIEW_TYPE_CUBE, VK_IMAGE_VIEW_TYPE_3D },   // 2D
+        { VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_VIEW_TYPE_CUBE, VK_IMAGE_VIEW_TYPE_3D },   // 2D array
+        { VK_IMAGE_VIEW_TYPE_CUBE, VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_VIEW_TYPE_3D }, // Cube
+        { VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, VK_IMAGE_VIEW_TYPE_CUBE, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_VIEW_TYPE_3D }, // Cube array
+        { VK_IMAGE_VIEW_TYPE_3D, VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_VIEW_TYPE_CUBE },   // 3D
+        { VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_IMAGE_VIEW_TYPE_CUBE, VK_IMAGE_VIEW_TYPE_3D },   // 2D MS
+    };
+    int vt_idx = 0; while (vt_idx < 6 && fallback_chain[vt_idx][0] != vt) vt_idx++;
+    for (int f = 0; f < 4 && vt_idx < 6; f++) {
+        VkImageViewType try_vt = fallback_chain[vt_idx][f];
+        vview_key k = { (uint32_t)fmt, (uint32_t)try_vt, lvl, nlvl, lay, nlay,
+            (uint32_t)sw[0] | (uint32_t)sw[1] << 8 | (uint32_t)sw[2] << 16 | (uint32_t)sw[3] << 24, (uint32_t)aspect };
+        pthread_mutex_lock(&t->vmu);
+        for (int i = 0; i < t->nviews; i++) if (!memcmp(&t->views[i].k, &k, sizeof k)) { VkImageView v = t->views[i].v; pthread_mutex_unlock(&t->vmu); return v; }
+        VkImageViewUsageCreateInfo uci = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, .usage = t->usage };
+        if (t->is3d && (try_vt == VK_IMAGE_VIEW_TYPE_2D || try_vt == VK_IMAGE_VIEW_TYPE_2D_ARRAY)) uci.usage &= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        if (fmt != t->fmt) { VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(g_pd, fmt, &fp); VkFormatFeatureFlags ff = fp.optimalTilingFeatures;
+            if (!(ff & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) uci.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
+            if (!(ff & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) uci.usage &= ~VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+            if (!(ff & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) uci.usage &= ~VK_IMAGE_USAGE_SAMPLED_BIT; }
+        VkImageViewCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .pNext = &uci, .image = t->img, .viewType = try_vt, .format = fmt,
+            .components = { (VkComponentSwizzle)sw[0], (VkComponentSwizzle)sw[1], (VkComponentSwizzle)sw[2], (VkComponentSwizzle)sw[3] },
+            .subresourceRange = { aspect, lvl, nlvl, lay, nlay } };
+        VkImageView v = VK_NULL_HANDLE; VkResult r = vkCreateImageView(g_dev, &ci, NULL, &v);
+        if (r) {
+            if (f == 0) RED_ONCE(4, "vkCreateImageView type %d format %d (image format %d %ux%ux%u layers %u) levels %u+%u layers %u+%u failed: %d", try_vt, fmt, t->fmt, t->w, t->h, t->d, t->layers, lvl, nlvl, lay, nlay, r);
+            pthread_mutex_unlock(&t->vmu);
+            continue;
+        }
+        t->views = realloc(t->views, (t->nviews + 1) * sizeof *t->views); t->views[t->nviews++] = (vview){k, v};
+        pthread_mutex_unlock(&t->vmu);
+        if (f > 0) RED_ONCE(4, "vkCreateImageView fallback: tried type %d, succeeded with %d for texture %ux%ux%u layers %u", vt, try_vt, t->w, t->h, t->d, t->layers);
+        return v;
+    }
+    return VK_NULL_HANDLE;
 }
 
 static uint64_t g_bc_gpu_levels, g_bc_gpu_copies; static char g_bc_line[64];   // levels / copies the BC layer converted (the memory line)
@@ -3569,11 +3588,7 @@ static VkImageView tex_view_for_(int tid, const spv_res *r, int storage, const c
     if (k == 4 && !x->is3d) { RED_ONCE(12, "shader declares 3D, texture ID %d is not 3D: falling back to 2D", tid); k = 0; vt = VK_IMAGE_VIEW_TYPE_2D; }
     if (k != 4 && x->is3d) { RED_ONCE(13, "shader declares a 2D-family image, texture ID %d is 3D: falling back to 3D", tid); k = 4; vt = VK_IMAGE_VIEW_TYPE_3D; }
     if (k == 5 ? x->samples <= 1 : x->samples > 1) { RED_ONCE(14, "multisample mismatch for texture ID %d (shader ms %d, texture %u samples)", tid, k == 5, x->samples); return VK_NULL_HANDLE; }
-    // System driver / Eden tolerate dimension mismatches (shader declares 2D but texture has 6 layers, etc.).
-    // PanVK is strict: fallback to texture's actual layout instead of failing or forcing 1 layer.
-    if (k == 0 && x->layers >= 6 && x->cube_ok) { RED_ONCE(12, "shader declares 2D, texture ID %d has 6 layers and is cube-compatible: using cube view", tid); k = 2; vt = VK_IMAGE_VIEW_TYPE_CUBE; ns = 6; }
-    else if (k == 0 && x->layers > 1) { RED_ONCE(12, "shader declares 2D, texture ID %d has %u layers: using 2D array view", tid, x->layers); k = 1; vt = VK_IMAGE_VIEW_TYPE_2D_ARRAY; }
-    else if (k == 0 || k == 5) ns = 1;
+    if (k == 0 || k == 5) ns = 1;
     // a cube view's layer count can be in cubes, not faces: Shield's environment cube is registered as 1 layer of a 6-face texture (read as 0, its water lost the
     // reflections and turned flat blue)
     if ((k == 2 || k == 3) && x->cube_ok && ns < 6 && x->layers - s0 >= 6) { uint32_t nc = ns ? ns : 1;
