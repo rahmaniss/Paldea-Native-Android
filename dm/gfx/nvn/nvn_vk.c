@@ -1644,6 +1644,7 @@ static uint64_t g_frame_no;   // (defined again below, where it is used most: a 
 #include "vk_crumbs.h"   // GPU breadcrumbs: what each submission held, printed when the GPU fails
 
 int dm_gpu_ts614(void);   // (hle_nvn.c: DM_GPU_TS=614, the Switch GPU's 614.4 MHz ticks)
+uint64_t dm_fast_gpu_div(void);   // (hle_nvn.c: DM_FAST_GPU_TIME=512, the GPU clock the guest sees runs that many times slower; 1 when off, never 0)
 static uint64_t gpu_ticks(void) { uint64_t g = guest_ns(); if (!g) g = mono_ns(); return dm_gpu_ts614() ? g * 384 / 625 : g * 12 / 625; }
 // Counter reports with the GPU's own time (DM_VK_REPORT_TS=0: off). A report's timestamp is when the GPU reached it: Game Freak's engines time their GPU work by the
 //   reports around it and lower their own 3D render scale when it runs long (Legends: Arceus main+0xcc35a4: GPU time / 33.3 ms, at 95 % one step lighter, up to 0.8 x 0.7;
@@ -1711,6 +1712,7 @@ static void post_apply(sub_t *s) {
                 if (!fz_set || o->v != fz_frame) { fz_set = 1; fz_frame = o->v; fz_ts = t; }
                 t = fz_ts; }
             else if (o->q && g_rtq) t = report_time(s, o->q, t); else if (t < g_rt_last) t = g_rt_last;   // (report_ts)
+            t /= dm_fast_gpu_div();   // (fast GPU time, DM_FAST_GPU_TIME: after the real-time work above, so g_rt_last and report_time stay in real ticks; dividing keeps the order)
             uint64_t rec[2] = { o->type == NVN_COUNTER_TYPE_SAMPLES_PASSED ? 0xffffu : (o->type == 0 || o->type == 0x10) && !DM_GAME_RENDER_COND ? t : 0, t };
             memcpy((void *)o->addr, rec, sizeof rec);
         }

@@ -2257,9 +2257,14 @@ NVN(nvnDeviceGetTexelFetchHandle, NVNtextureHandle, const NVNdevice *d, int tex)
 //   the hardware writes them. Sword / Shield read the two timestamps of a frame straight from memory and convert them as 614.4 MHz ticks, so on the 19.2 MHz clock
 //   the GPU time they measure is 32 times too small (their step index, main+0x5df360). This conversion follows the same switch
 int dm_gpu_ts614(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_GPU_TS"); v = e && !strcmp(e, "614"); } return v; }
-NVN(nvnDeviceGetTimestampInNanoseconds, uint64_t, const NVNdevice *d, const NVNcounterData *c) { (void)d; return dm_gpu_ts614() ? c->timestamp * 625 / 384 : c->timestamp * 625 / 12; }
+// Fast GPU time (DM_FAST_GPU_TIME=512; the yuzu setting "fast_gpu_time": GetTicks() divides the GPU clock by 256 * overclock, so Medium = 256, High = 512; unset / 0 / 1: off).
+//   The guest's GPU clock runs that many times slower, so the time a game measures between two counter reports (and with GetCurrentTimestampInNanoseconds) shrinks by the same factor and a
+//   game that lowers its render scale when the GPU runs long (Game Freak's engines, see nvn_vk.c report_ts) sees a fast GPU. Counter timestamps (nvn_vk.c post_apply) and the current GPU time
+//   below are divided by this number: the two stay on the same clock. Never 0
+uint64_t dm_fast_gpu_div(void) { static uint64_t v; if (!v) { const char *e = getenv("DM_FAST_GPU_TIME"); long n = e ? atol(e) : 0; v = n > 1 ? (uint64_t)n : 1; if (v > 1) LOG("[nvn] fast GPU time: the GPU clock is divided by %llu (DM_FAST_GPU_TIME)", (unsigned long long)v); } return v; }
+NVN(nvnDeviceGetTimestampInNanoseconds, uint64_t, const NVNdevice *d, const NVNcounterData *c) { (void)d; return dm_gpu_ts614() ? c->timestamp * 625 / 384 : c->timestamp * 625 / 12; }   // (the stored timestamp is already divided: nvn_vk.c post_apply)
 // Current GPU time (ns): the same clock as the counter timestamps -- the guest clock (guest_ns, nvn_mtl.m gpu_ticks)
-NVN(nvnDeviceGetCurrentTimestampInNanoseconds, uint64_t, const NVNdevice *d) { (void)d; return guest_ns(); }
+NVN(nvnDeviceGetCurrentTimestampInNanoseconds, uint64_t, const NVNdevice *d) { (void)d; return guest_ns() / dm_fast_gpu_div(); }   // (fast GPU time: the same division as the counter timestamps)
 NVN(nvnDeviceRegisterFastClearColor, NVNboolean, NVNdevice *d, const float *c, NVNformat f) { (void)d; (void)c; (void)f; return 1; }
 // Same as the color one: a fast clear value is only a hint to the Tegra hardware (Tears of the Kingdom registers its depth clear at startup)
 NVN(nvnDeviceRegisterFastClearDepth, NVNboolean, NVNdevice *d, float v) { (void)d; (void)v; return 1; }
