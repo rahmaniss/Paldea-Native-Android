@@ -6,6 +6,8 @@
 # Blobs with the same bytes are stored once: their index entries hold the same offset (every reader goes by the offsets: nvn_vk.c pak_find, setup_game.py pak_merge).
 #   About half of Sword / Shield's 38,501 shaders are another shader's code under a different key (same code, a control section that differs in 8 bytes) and
 #   translate to the same SPIR-V: 22 % of the pack's bytes (census 2026-11-22). DM_PAK_DEDUP=0: every blob stored for itself, as before.
+# Memory: neither mode holds the pack in memory. Packing writes each blob as it is read (the index, whose size is known up front, last), compressing reads and compresses at most 64 MB of blobs at
+#   a time. The first form used to keep every blob until the end: on DRAGON QUEST VII Reimagined (62,901 shaders) the packing was stopped by the phone (SIGABRT, no Python error). The bytes written are the same.
 # Usage: spv_pak.py <dir b-<chain>> <out.pak>  |  spv_pak.py --compress <in.pak> <out.pak>
 import hashlib, os, struct, sys, zlib
 DEDUP = os.environ.get('DM_PAK_DEDUP', '1') != '0'
@@ -35,13 +37,17 @@ if sys.argv[1] == '--compress':
     with open(out, 'wb') as g, ThreadPoolExecutor(workers) as ex:
         compressed_ver = 4 if ver == 3 else 2
         g.write(b'NXSP' + struct.pack('<II', compressed_ver, n) + h[12:28]); g.write(b'\0' * (stride * n))
-        W = 1024   # blobs read and compressed at a time
-        for w0 in range(0, len(jobs), W):
-            win = jobs[w0:w0 + W]; raw = []
-            for _, _, o, l in win: f.seek(o); raw.append(f.read(l))
+        W, WB = 1024, 64 << 20   # blobs, and bytes of them, read and compressed at a time (a window is as many as fit both: the order of the blobs in the pack does not depend on it)
+        w0 = 0
+        while w0 < len(jobs):
+            win = []; raw = []; held = 0
+            while w0 + len(win) < len(jobs) and len(win) < W and held < WB:
+                job = jobs[w0 + len(win)]; win.append(job); f.seek(job[2]); b = f.read(job[3]); raw.append(b); held += len(b)
+            w0 += len(win)
             for (ei, k, o, l), z in zip(win, ex.map(comp, raw)):
                 for ei2, k2 in (same.get((o, l)) or [(ei, k)]): ents[ei2][k2] = off; ents[ei2][k2 + 1] = len(z)
                 g.write(z); off += len(z)
+            del raw
         g.seek(28)
         for row in ents:
             if ver == 3: g.write(row[0] + struct.pack('<QIQIQI', *row[1:]))
@@ -50,28 +56,31 @@ if sys.argv[1] == '--compress':
 d, out = sys.argv[1], sys.argv[2]; chain = os.path.basename(d.rstrip('/'))[2:]
 keys = sorted(f[:-4] for f in os.listdir(d) if f.endswith('.spv') and not f.endswith('.gl.spv') and os.path.exists(os.path.join(d, f[:-4] + '.vkr')))
 has_gl = any(os.path.exists(os.path.join(d, k + '.gl.spv')) for k in keys)
-ver = 3 if has_gl else 1; ent = 44 if has_gl else 32; head = 4 + 4 + 4 + 16; off = head + ent * len(keys); idx = []; blobs = []; seen = {}; shared = [0, 0]
-def put(b):   # the blob's offset: where an equal one already is, else at the end
+ver = 3 if has_gl else 1; ent = 44 if has_gl else 32; head = 4 + 4 + 4 + 16; off = head + ent * len(keys); idx = []; seen = {}; shared = [0, 0]
+g = open(out, 'wb'); g.write(b'\0' * off)   # room for the header and the index (their size is known: one entry for each shader), filled in last, when every offset is
+def put(b):   # the blob's offset: where an equal one already is, else at the end of what is written (written now, not kept)
     global off
     h = hashlib.sha256(b).digest() if DEDUP else None
     if h in seen: shared[0] += 1; shared[1] += len(b); return seen[h]
-    o = off; blobs.append(b); off += len(b)
+    o = off; g.write(b); off += len(b)
     if DEDUP: seen[h] = o
     return o
+def read(path):
+    with open(path, 'rb') as f: return f.read()
 for k in keys:
-    s = open(os.path.join(d, k + '.spv'), 'rb').read(); r = open(os.path.join(d, k + '.vkr'), 'rb').read()
+    s = read(os.path.join(d, k + '.spv')); r = read(os.path.join(d, k + '.vkr'))
     so = put(s); ro = put(r)
     glp = os.path.join(d, k + '.gl.spv')
     if has_gl and os.path.exists(glp):
-        gl = open(glp, 'rb').read(); go = put(gl)
+        gl = read(glp); go = put(gl)
         idx.append((bytes.fromhex(k), so, len(s), ro, len(r), go, len(gl)))
     elif has_gl: idx.append((bytes.fromhex(k), so, len(s), ro, len(r), 0, 0))
     else: idx.append((bytes.fromhex(k), so, len(s), ro, len(r)))
-with open(out, 'wb') as f:
-    f.write(b'NXSP' + struct.pack('<II', ver, len(keys)) + chain.encode().ljust(16, b'\0'))
-    for row in idx:
-        if has_gl: f.write(row[0] + struct.pack('<QIQIQI', *row[1:]))
-        else: f.write(row[0] + struct.pack('<QIQI', *row[1:]))
-    for b in blobs: f.write(b)
+g.seek(0)
+g.write(b'NXSP' + struct.pack('<II', ver, len(keys)) + chain.encode().ljust(16, b'\0'))
+for row in idx:
+    if has_gl: g.write(row[0] + struct.pack('<QIQIQI', *row[1:]))
+    else: g.write(row[0] + struct.pack('<QIQI', *row[1:]))
+g.close()
 print(f'{out}: {len(keys)} shaders, {off / 1e6:.0f} MB, chain {chain}, GL depth variants {sum(bool(r[-1]) for r in idx) if has_gl else 0}'
       + (f'; {shared[0]} blobs equal to another one stored once ({shared[1] / 1e6:.0f} MB less)' if shared[0] else ''))

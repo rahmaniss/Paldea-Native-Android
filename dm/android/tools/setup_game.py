@@ -206,6 +206,28 @@ def translation_kept(work, chain):
     except (OSError, ValueError): return False
     return m.get('chain') == chain and m.get('found') == found_digest(work) and bool(m.get('found'))
 
+def translated_all(vk, found_keys):
+    """True when the shader build's folder holds a .spv for every shader the scan found. With a valid translation mark (translation_kept) that is a finished translation, which a retry
+    of the same setup does not run again (62,901 shaders of DRAGON QUEST VII Reimagined took 42 minutes; a retry after a failed pack went through all of them again)"""
+    try: have = {f[:-4] for f in os.listdir(vk) if f.endswith('.spv') and not f.endswith('.gl.spv')}
+    except OSError: return False
+    return bool(found_keys) and all(k.hex() in have for k in found_keys)
+
+# The uncompressed pack (shaders.raw.pak) is finished when spv_pak.py got to its end: <raw>.ok then holds its size and the digest of the shader list it was made from, written after it. A retry after
+# a failed compression takes the pack as it is; a pack with no such mark (a packing that was stopped) is made again.
+def raw_pack_kept(raw, work):
+    m = read_json(raw + '.ok')
+    try: return bool(m) and m.get('size') == os.path.getsize(raw) and m.get('found') == found_digest(work) and bool(m.get('found'))
+    except OSError: return False
+
+def raw_pack_clear(raw):
+    for f in (raw + '.ok', raw):
+        try: os.remove(f)
+        except FileNotFoundError: pass
+
+def raw_pack_mark(raw, work):
+    with open(raw + '.ok', 'w', encoding='utf-8') as f: json.dump({'size': os.path.getsize(raw), 'found': found_digest(work)}, f)
+
 def explain_failure(log_path, files):
     """The unpacker's known failures in words a player can act on (from the end of setup.log), and whether setting up anyway (--allow-damaged) can get past
     it; ('', False) when it is none of them"""
@@ -569,43 +591,54 @@ def main():
         if not resumed:
             for d in glob.glob(os.path.join(S, 'dmsh_*')): shutil.rmtree(d, ignore_errors=True)   # an interrupted run's scratch dir would count toward the progress
         os.makedirs(vk, exist_ok=True)
-        stop = threading.Event(); found = os.path.join(a.work, 'shader_map.found.tsv'); same = {}
-        # each distinct program translated once (distinct_shaders), with DM_SETUP_DEDUP=1 only: OFF by default. It gives the same pack, but a full PC setup of Shield
-        #   (22 translators, 2026-11-22) took 75 min with it against 7 min without, twice in either order; why the shader build is that much slower on the shorter
-        #   map is not known yet. Every shader is translated for itself, as before, until that is found
-        if os.environ.get('DM_SETUP_DEDUP', '0') == '1':
-            uniq = os.path.join(a.work, 'shader_map.distinct.tsv')
-            try:
-                over = PROFILE.table('msl_override')
-                same = distinct_shaders(found, pkg, [str(PROFILE.table('shader_facts.tsv')), os.path.join(a.work, 'shader_facts.found.tsv')],
-                                        {f.name[:-len('_b.metal')] for f in over.glob('*_b.metal')} if over.is_dir() else set(), uniq)
-            except (OSError, ValueError) as e: log.write(f'shaders: the repeats could not be found ({e}): every shader is translated\n'); same = {}
-            if same: log.write(f'shaders: {len(same)} are repeats of another one, {len(found_keys) - len(same)} to translate\n'); log.flush(); found = uniq
-        threading.Thread(target=watch_translation, args=(found, S, os.path.join(cache, 'b-' + chain), stop), daemon=True).start()
-        # the translators go through dmsh_gate when the app has it: each beyond the first starts only while the phone has the memory for it (dmsh_gate.c)
-        gate = os.path.isfile(tool('dmsh_gate')) and os.path.isfile('/proc/meminfo')
-        xenv = dict(XLATE=tool('dmsh_gate'), DM_GATE_EXEC=tool('dmsh_xlate'), DM_GATE_SLOTS=env.get('J', '8'), DM_GATE_DIR=S) if gate else dict(XLATE=tool('dmsh_xlate'))
-        log.write(f'translators: {env.get("J", "8")} at most, ' + ('started as memory allows (dmsh_gate)\n' if gate else 'all at once (no dmsh_gate)\n'))
-        try: run([py, chain_tool('dmsh_build.py'), pkg, cache], retry_killed=3,
-            env=dict(env, DMSH_SPV_ONLY='1', VK_SPV_OUT=vk, **xenv, DMSH_CAS=os.path.join(S, 'cas'), WORK=S,
-                     DMSH_SOURCE_MAP=found,
-                     DMSH_FACTS=os.path.join(a.work, 'shader_facts.found.tsv'),
-                     DMSH_PAIRS=os.path.join(a.work, 'shader_pairs.found.tsv'),
-                     MAIN=os.path.join(exefs, 'main')))
-        finally: stop.set()
-        built = os.path.join(cache, 'b-' + chain)
-        # No shader came out (every one failed in the shader build, e.g. spirv-cross could not be started): the setup stops here. It used to go on, write a pack
-        #   of 0 shaders over the player's working one and mark the game ready (seen on the Android emulator, 2026-11-21)
-        if not any(f.endswith('.spv') and not f.endswith('.gl.spv') for f in os.listdir(vk)):
-            raise RuntimeError(f'the shader translation produced no shaders (its last lines are in {log.name}); the shader pack was left as it was')
-        write_translated(a.work, chain)
+        # The translation was finished by an earlier run of these same shaders (translated.json, and a .spv in vk for every shader of the scan): it is not run again, the setup goes on at step 5
+        done4 = translation_kept(a.work, chain) and translated_all(vk, found_keys)
+        if done4:
+            log.write(f'the translation of these {len(found_keys):,} shaders was finished by an earlier run: kept, not run again\n')
+            print(f'STEP 4/{len(steps)} {steps[3]} (kept: all {len(found_keys):,} already translated)', flush=True)
+            built = os.path.join(cache, 'b-' + chain); same = {}
+        else:
+            stop = threading.Event(); found = os.path.join(a.work, 'shader_map.found.tsv'); same = {}
+            # each distinct program translated once (distinct_shaders), with DM_SETUP_DEDUP=1 only: OFF by default. It gives the same pack, but a full PC setup of Shield
+            #   (22 translators, 2026-11-22) took 75 min with it against 7 min without, twice in either order; why the shader build is that much slower on the shorter
+            #   map is not known yet. Every shader is translated for itself, as before, until that is found
+            if os.environ.get('DM_SETUP_DEDUP', '0') == '1':
+                uniq = os.path.join(a.work, 'shader_map.distinct.tsv')
+                try:
+                    over = PROFILE.table('msl_override')
+                    same = distinct_shaders(found, pkg, [str(PROFILE.table('shader_facts.tsv')), os.path.join(a.work, 'shader_facts.found.tsv')],
+                                            {f.name[:-len('_b.metal')] for f in over.glob('*_b.metal')} if over.is_dir() else set(), uniq)
+                except (OSError, ValueError) as e: log.write(f'shaders: the repeats could not be found ({e}): every shader is translated\n'); same = {}
+                if same: log.write(f'shaders: {len(same)} are repeats of another one, {len(found_keys) - len(same)} to translate\n'); log.flush(); found = uniq
+            threading.Thread(target=watch_translation, args=(found, S, os.path.join(cache, 'b-' + chain), stop), daemon=True).start()
+            # the translators go through dmsh_gate when the app has it: each beyond the first starts only while the phone has the memory for it (dmsh_gate.c)
+            gate = os.path.isfile(tool('dmsh_gate')) and os.path.isfile('/proc/meminfo')
+            xenv = dict(XLATE=tool('dmsh_gate'), DM_GATE_EXEC=tool('dmsh_xlate'), DM_GATE_SLOTS=env.get('J', '8'), DM_GATE_DIR=S) if gate else dict(XLATE=tool('dmsh_xlate'))
+            log.write(f'translators: {env.get("J", "8")} at most, ' + ('started as memory allows (dmsh_gate)\n' if gate else 'all at once (no dmsh_gate)\n'))
+            try: run([py, chain_tool('dmsh_build.py'), pkg, cache], retry_killed=3,
+                env=dict(env, DMSH_SPV_ONLY='1', VK_SPV_OUT=vk, **xenv, DMSH_CAS=os.path.join(S, 'cas'), WORK=S,
+                         DMSH_SOURCE_MAP=found,
+                         DMSH_FACTS=os.path.join(a.work, 'shader_facts.found.tsv'),
+                         DMSH_PAIRS=os.path.join(a.work, 'shader_pairs.found.tsv'),
+                         MAIN=os.path.join(exefs, 'main')))
+            finally: stop.set()
+            built = os.path.join(cache, 'b-' + chain)
+            # No shader came out (every one failed in the shader build, e.g. spirv-cross could not be started): the setup stops here. It used to go on, write a pack
+            #   of 0 shaders over the player's working one and mark the game ready (seen on the Android emulator, 2026-11-21)
+            if not any(f.endswith('.spv') and not f.endswith('.gl.spv') for f in os.listdir(vk)):
+                raise RuntimeError(f'the shader translation produced no shaders (its last lines are in {log.name}); the shader pack was left as it was')
+            write_translated(a.work, chain)
 
         step(5)
-        reflect(vk, built)
-        if same: log.write(f'shaders: {share_translated(vk, same)} repeats take their translated shader\'s files\n'); log.flush()
+        raw = os.path.join(S, 'shaders.raw.pak'); raw_kept = raw_pack_kept(raw, a.work)   # (kept: the packing finished, only the compression after it did not)
+        if raw_kept: log.write('the uncompressed shader pack of the last run is complete: kept, not packed again\n')
+        else:
+            raw_pack_clear(raw)
+            reflect(vk, built)
+            if same: log.write(f'shaders: {share_translated(vk, same)} repeats take their translated shader\'s files\n'); log.flush()
         # the pack compressed (zlib per shader, the engine inflates each as it loads it: nvn_vk.c pak_blob): about 3.4 times smaller on the phone (Violet 2.9 GB → 0.85 GB, Sword 2.3 → 0.7)
-        raw = os.path.join(S, 'shaders.raw.pak')
-        run([py, os.path.join(DM, 'android/tools/spv_pak.py'), vk, raw])
+        if not raw_kept:
+            run([py, os.path.join(DM, 'android/tools/spv_pak.py'), vk, raw]); raw_pack_mark(raw, a.work)
         part = os.path.join(a.out, 'shaders.pak.part')   # written beside it, then swapped in: a setup stopped while writing leaves the old pack whole
         run([py, os.path.join(DM, 'android/tools/spv_pak.py'), '--compress', raw, part]); os.replace(part, os.path.join(a.out, 'shaders.pak'))
         os.remove(raw)
