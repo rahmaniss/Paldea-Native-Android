@@ -12,7 +12,7 @@
 # Usage: setup_game.py --keys <dir with prod.keys [title.keys]> --base <.nsp|.xci> [--update <.nsp>] [--dlc <.nsp> ...] --out <game dir> --work <scratch dir>
 #                      --bin <dir with nx_extract, dmsh_xlate, spirv-cross> [--ext-font <nintendo_ext.ttf>] [--std-font <ttf>]
 # Environment: DM_GAME (the profile: the app's game, SetupActivity passes it; default 01008DB008C2C000, Pokémon Shield), J (jobs)
-import argparse, glob, hashlib, os, re, shutil, signal, struct, subprocess, sys, threading, time, zlib
+import argparse, glob, hashlib, json, os, re, shutil, signal, struct, subprocess, sys, threading, time, zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__)); DM = os.path.normpath(os.path.join(HERE, '../..'))
 GAME = os.environ.setdefault('DM_GAME', '01008DB008C2C000')
@@ -38,6 +38,62 @@ def chain_tool(name):
                 _TOOLS = os.path.join(chain_tree.materialize(gen, t), 'gfx/tools')
                 print(f'shader tools: chain generation {gen or "live"} ({_TOOLS})', flush=True)
     return os.path.join(_TOOLS, name)
+
+# ---- Steps that are done stay done ------------------------------------------------------------------------------------------------------------------------------------------
+# A setup that failed, was paused or was stopped goes on where it stopped instead of unpacking the dump again. <work>/stages.json holds one mark for each of steps 1 and 2, written only once
+# that step is complete (a stop in the middle of a step leaves no mark: that step runs again, whole). A mark holds a fingerprint of what the step depends on, and is used only when the fingerprint
+# is the same now: step 1: the chosen dump files (path, size, time), prod.keys, nx_extract, where the game goes; step 2: patch_nso.py, the profile's game.tsv and its modules. Step 3's own mark
+# is resume.json (below), with the same kind of fingerprint added: the scan of the shaders is kept only for the same dump, tools and profile tables. Step 4 and 5 keep their translation (translation_kept).
+def stat_sig(path):
+    """[size, modified time] of a file, or None: a dump is far too big to read through twice"""
+    try: st = os.stat(path)
+    except (OSError, TypeError): return None
+    return [st.st_size, int(st.st_mtime)]
+
+def file_sig(path):
+    """[size, SHA-1] of a script or table, [size, modified time] of a big file (a binary tool), or None when there is no such file"""
+    try:
+        st = os.stat(path)
+        if st.st_size > 16 << 20: return [st.st_size, int(st.st_mtime)]
+        with open(path, 'rb') as f: return [st.st_size, hashlib.sha1(f.read()).hexdigest()]
+    except (OSError, TypeError): return None
+
+def norm(x): return json.loads(json.dumps(x))   # what a mark reads back as (lists for tuples): the form fingerprints are compared in
+
+def inputs_sig(a, keys, out_cli):
+    """What step 1 (the unpacking) depends on"""
+    return norm({'files': [[f, stat_sig(f)] for f in [a.base, a.update] + list(a.dlc) if f], 'keys': file_sig(keys), 'nx': file_sig(os.path.join(a.bin, 'nx_extract')),
+                 'damaged': bool(a.allow_damaged), 'root': a.root, 'games': a.games, 'out': out_cli})
+
+def rewrite_sig(profile):
+    """What step 2 (the rewritten code) depends on"""
+    return norm({'patch': file_sig(os.path.join(DM, 'tools/patch_nso.py')), 'profile': file_sig(os.path.join(str(profile.dir), 'game.tsv')), 'modules': profile.words('modules')})
+
+def split_sig(profile):
+    """What step 3 (the scan of the shaders) depends on besides steps 1 and 2: the scan's own tools and the profile's tables it is compared with"""
+    return norm({'split': file_sig(os.path.join(DM, 'gfx/tools/shader_split.py')), 'uepak': file_sig(os.path.join(DM, 'gfx/tools/uepak.py')),
+                 'tables': [file_sig(str(profile.table(t))) for t in ('shader_map.tsv', 'shader_facts.tsv', 'shader_pairs.tsv')]})
+
+def step3_sig(a, keys, out_cli, profile):
+    return {'inputs': inputs_sig(a, keys, out_cli), 'rewrite': rewrite_sig(profile), 'split': split_sig(profile)}
+
+def read_json(path):
+    try:
+        with open(path, encoding='utf-8') as f: return json.load(f)
+    except (OSError, ValueError): return {}
+
+def stage_load(work): return read_json(os.path.join(work, 'stages.json'))
+
+def stage_save(work, **marks):
+    """Adds marks to stages.json (written beside it and swapped in: a stop while writing leaves the old file whole)"""
+    d = stage_load(work); d.update(marks); p = os.path.join(work, 'stages.json')
+    with open(p + '.part', 'w', encoding='utf-8') as f: json.dump(d, f)
+    os.replace(p + '.part', p)
+
+def stage_clear(work):
+    try: os.remove(os.path.join(work, 'stages.json'))
+    except FileNotFoundError: pass
+
 
 def write_runtime_shader_map(found_map, profile_map, output):
     """Use shader locations found in this dump, retaining profile slots for runtime-captured shaders."""
@@ -198,7 +254,7 @@ def main():
     ap.add_argument('--scratch', help='the folder for the shader steps\' many small files (the scan\'s packages, the translation, its cache, the reflection, the raw pack): the app\'s private storage, where a file costs a fraction of what it does in shared storage (#262: 10,000 small files written in 0.5 s there, 26 s in /sdcard); default --work')
     ap.add_argument('--installed', help='the folder of an installed app\'s APKs that already hold this game (assets/game: RomFS and the rewritten code; the Legends: Arceus app built on a PC): set up from them instead of a dump')
     ap.add_argument('--flat-normals', action='store_true', help='only make the profile\'s flat normal maps (flat_normals: Legends: Arceus "No reflections") for the game set up in --out')
-    ap.add_argument('--resume', action='store_true', help='go on from the shader translation when an earlier run of this setup got that far (resume.json in --work)')
+    ap.add_argument('--resume', action='store_true', help='go on from the shader translation when an earlier run of this setup got that far (resume.json in --work). Without it a setup of the same files, tools and profile still keeps what it finished: the unpacked game (step 1), the rewritten code (step 2) and the scanned shaders (step 3), see stages.json')
     a = ap.parse_args()
     if a.mod_shaders is not None: return mod_shaders(a)
     if a.flat_normals: return flat_normals(a)
@@ -249,12 +305,18 @@ def main():
         finally: stop5.set()
     keys = os.path.join(a.keys, 'prod.keys') if a.keys else None
     if not a.shaders_only and not a.installed and not (keys and os.path.isfile(keys)): raise RuntimeError(f'no prod.keys in {a.keys}')
-    ex = os.path.join(a.work, 'extract')
+    ex = os.path.join(a.work, 'extract'); out_cli = a.out   # (out_cli: --out as given: the dump may name another game, which moves a.out)
 
     # --resume (the setup screen, after Android stopped this setup, #51 / #52: exit 137 during the shader translation): resume.json, written once the shader scan is done,
     #   says what steps 1-3 found; the unpacked game, the rewritten code and the scanned shaders are still in place, and the translation goes on from what it had done
     state = os.path.join(a.work, 'resume.json'); resumed = False; from_app = False
-    if a.resume and os.path.isfile(state) and (a.shaders_only or os.path.isfile(os.path.join(ex, 'ExeFS', 'main'))) and os.path.isdir(os.path.join(S, 'shader_pkg')):
+    want_resume = a.resume
+    if not want_resume and not a.shaders_only and not a.installed and a.base and os.path.isfile(state):   # no flag needed: the same dump, tools and profile tables as the run that scanned the shaders
+        st0 = read_json(state)
+        try: prof0 = _game.load(st0['game']) if st0.get('game') else PROFILE
+        except SystemExit: prof0 = None
+        if prof0 is not None and st0.get('sig') == norm(step3_sig(a, keys, out_cli, prof0)) and os.path.isfile(os.path.join(a.work, 'shader_map.found.tsv')): want_resume = True; log.write('the last setup of these files got through the shader scan: it goes on from there\n')
+    if want_resume and os.path.isfile(state) and (a.shaders_only or os.path.isfile(os.path.join(ex, 'ExeFS', 'main'))) and os.path.isdir(os.path.join(S, 'shader_pkg')):
         import json
         st = json.load(open(state, encoding='utf-8'))
         a.out = st['out']; games = st['games']; files = st['files']
@@ -341,81 +403,101 @@ def main():
             env=dict(env, DM_NVN_CAPTURE=os.path.join(a.out, 'nvn_capture'), DM_SPLIT_TARGETED='1'))
         from_app = True   # (steps 1-3 done: on to the translation)
     elif not resumed:
-        step(1)
-        if os.path.isdir(ex): shutil.rmtree(ex)
-        # the DLC unpacks into the scratch folder first: which game the files are is only known once they are unpacked, and the chosen game's own DLC (another game's
-        # when the files are the other one of the pair) must stay until this setup replaces it
-        aoc = os.path.join(a.work, 'aoc'); shutil.rmtree(aoc, ignore_errors=True)
-        # every chosen file in one run: the unpacker tells base game, update and DLC apart by their contents, not their names or the order they were chosen in
-        # (an update named without [UPD], a merged XCI, DLC chosen first all work)
-        files = [f for f in [a.base, a.update] + a.dlc if f]
-        log.write('selected files:\n')
-        for f in files:
-            try: log.write(f'  {f} ({os.path.getsize(f)} bytes)\n')
-            except OSError as e: log.write(f'  {f} (stat failed: {e})\n')
-        try:
-            free = shutil.disk_usage(a.work).free
-            log.write(f'free space at extraction start: {free} bytes\n')
-        except OSError as e: free = None; log.write(f'free-space check failed: {e}\n')
-        # the unpacked game takes about as much as the files it comes from, plus the shaders: said now, not as a failure halfway through the unpacking
-        try: need = sum(os.path.getsize(f) for f in files) + (1 << 30)
-        except OSError: need = 0
-        if free is not None and need and free < need:
-            raise RuntimeError(f'not enough free storage: the setup needs about {need / (1 << 30):.1f} GB free and the phone has {free / (1 << 30):.1f} GB. '
-                               'Free some space (or delete files you copied into the app), then set up again')
-        run([tool('nx_extract'), keys, files[0], '-', ex, '--aoc-dir', aoc] + [x for f in files[1:] for x in ('--more', f)] + (['--allow-damaged'] if a.allow_damaged else []))
-        exefs, romfs = os.path.join(ex, 'ExeFS'), os.path.join(ex, 'RomFS')
-        if not os.path.isfile(os.path.join(exefs, 'main')): raise RuntimeError(f'the dump has no main module: is it {NAME}?')
-        # another game (the other one of Sword and Shield most often, #46) said so before the version check, which would otherwise ask for an update the user already chose:
-        # control.nacp holds the title's application ID at 0x3038 and its English name at 0
-        try:
-            nacp = open(os.path.join(ex, 'control.nacp'), 'rb').read()
-            tid = struct.unpack_from('<Q', nacp, 0x3038)[0]
-            name = nacp[:0x200].split(b'\0')[0].decode('utf-8', 'replace')
-        except (OSError, struct.error): tid, name = 0, ''
-        # --games (the app's games, its own first) and --root (the app's folder): the dump says which game it is, and it is set up in that game's place: the first game in
-        # --root, another in --root/<title ID>, replacing what was there (one of each game). Without --games, the profile's game only
-        games = [g for g in (a.games or '').split(',') if g]
-        if tid and games:
-            hit = next((i for i, g in enumerate(games) if int(g, 16) == tid), None)
-            if hit is None:
-                have = ' and '.join(_game.load(g).get('name') for g in games)
-                raise RuntimeError(f'your files are {name or "another game"} ({tid:016X}): this app runs {have}')
-            PROFILE = _game.load(games[hit]); NAME = PROFILE.get('name'); env['DM_GAME'] = os.environ['DM_GAME'] = games[hit]
-            out = a.root if hit == 0 else os.path.join(a.root, games[hit].upper())
-            if os.path.realpath(out) != os.path.realpath(a.out):
-                os.makedirs(out, exist_ok=True); a.out = out
-            log.write(f'the dump is {NAME} ({tid:016X}): set up in {a.out}\n'); print(f'GAME {games[hit].upper()}', flush=True)
-        elif tid and tid != PROFILE.title_id:
-            other = _game.by_title(tid)
-            name = (other.get('name') if other else name) or 'another game'
-            raise RuntimeError(f'your files are {name} ({tid:016X}), not {NAME} ({PROFILE.title_id:016X})')
-        # the game's version, checked now rather than as a failure ten minutes later in the shader steps: the code (main's build ID) must be one the profile knows
-        with open(os.path.join(exefs, 'main'), 'rb') as f: build_id = f.read(0x50)[0x40:0x50].hex()
-        builds = PROFILE.builds(); want = ', '.join(sorted(b['display'] for b in builds.values()))
-        log.write(f'main build ID {build_id}\n')   # (with the unpacker's "N updates in the files" line: which update's code was taken)
-        if build_id not in {b.get('main') for b in builds.values()}:
-            have = ''
-            try: have = open(os.path.join(ex, 'control.nacp'), 'rb').read()[0x3060:0x3070].split(b'\0')[0].decode()
-            except OSError: pass
-            raise RuntimeError(f'your files hold {NAME} {have or "of an unknown version"}, and this app needs update {want}: '
-                               f'choose the {want} update too (a separate update file, or a dump that includes it)')
+        # step 1 kept: the dump was unpacked by an earlier run of these same files (stages.json), and nothing in it has changed
+        s1 = stage_load(a.work).get('unpacked')
+        skip1 = bool(s1 and a.base and s1.get('sig') == inputs_sig(a, keys, out_cli) and os.path.isfile(os.path.join(ex, 'ExeFS', 'main')) and os.path.isdir(os.path.join(ex, 'RomFS')))
+        if skip1:
+            files, games, a.out = s1['files'], s1['games'], s1['out']
+            if s1.get('game'): PROFILE = _game.load(s1['game']); NAME = PROFILE.get('name'); env['DM_GAME'] = os.environ['DM_GAME'] = s1['game']
+            exefs, romfs, aoc = os.path.join(ex, 'ExeFS'), os.path.join(ex, 'RomFS'), os.path.join(a.out, 'aoc'); os.makedirs(a.out, exist_ok=True)
+            step(1, ' (kept: already unpacked)')
+            if games and s1.get('game'): print(f'GAME {s1["game"].upper()}', flush=True)
+        else:
+            stage_clear(a.work)   # a fresh unpacking: no mark of an earlier one, and no scan of the shaders of an earlier one, stays
+            try: os.remove(state)
+            except FileNotFoundError: pass
+            step(1)
+            if os.path.isdir(ex): shutil.rmtree(ex)
+            # the DLC unpacks into the scratch folder first: which game the files are is only known once they are unpacked, and the chosen game's own DLC (another game's
+            # when the files are the other one of the pair) must stay until this setup replaces it
+            aoc = os.path.join(a.work, 'aoc'); shutil.rmtree(aoc, ignore_errors=True)
+            # every chosen file in one run: the unpacker tells base game, update and DLC apart by their contents, not their names or the order they were chosen in
+            # (an update named without [UPD], a merged XCI, DLC chosen first all work)
+            files = [f for f in [a.base, a.update] + a.dlc if f]
+            log.write('selected files:\n')
+            for f in files:
+                try: log.write(f'  {f} ({os.path.getsize(f)} bytes)\n')
+                except OSError as e: log.write(f'  {f} (stat failed: {e})\n')
+            try:
+                free = shutil.disk_usage(a.work).free
+                log.write(f'free space at extraction start: {free} bytes\n')
+            except OSError as e: free = None; log.write(f'free-space check failed: {e}\n')
+            # the unpacked game takes about as much as the files it comes from, plus the shaders: said now, not as a failure halfway through the unpacking
+            try: need = sum(os.path.getsize(f) for f in files) + (1 << 30)
+            except OSError: need = 0
+            if free is not None and need and free < need:
+                raise RuntimeError(f'not enough free storage: the setup needs about {need / (1 << 30):.1f} GB free and the phone has {free / (1 << 30):.1f} GB. '
+                                   'Free some space (or delete files you copied into the app), then set up again')
+            run([tool('nx_extract'), keys, files[0], '-', ex, '--aoc-dir', aoc] + [x for f in files[1:] for x in ('--more', f)] + (['--allow-damaged'] if a.allow_damaged else []))
+            exefs, romfs = os.path.join(ex, 'ExeFS'), os.path.join(ex, 'RomFS')
+            if not os.path.isfile(os.path.join(exefs, 'main')): raise RuntimeError(f'the dump has no main module: is it {NAME}?')
+            # another game (the other one of Sword and Shield most often, #46) said so before the version check, which would otherwise ask for an update the user already chose:
+            # control.nacp holds the title's application ID at 0x3038 and its English name at 0
+            try:
+                nacp = open(os.path.join(ex, 'control.nacp'), 'rb').read()
+                tid = struct.unpack_from('<Q', nacp, 0x3038)[0]
+                name = nacp[:0x200].split(b'\0')[0].decode('utf-8', 'replace')
+            except (OSError, struct.error): tid, name = 0, ''
+            # --games (the app's games, its own first) and --root (the app's folder): the dump says which game it is, and it is set up in that game's place: the first game in
+            # --root, another in --root/<title ID>, replacing what was there (one of each game). Without --games, the profile's game only
+            games = [g for g in (a.games or '').split(',') if g]
+            if tid and games:
+                hit = next((i for i, g in enumerate(games) if int(g, 16) == tid), None)
+                if hit is None:
+                    have = ' and '.join(_game.load(g).get('name') for g in games)
+                    raise RuntimeError(f'your files are {name or "another game"} ({tid:016X}): this app runs {have}')
+                PROFILE = _game.load(games[hit]); NAME = PROFILE.get('name'); env['DM_GAME'] = os.environ['DM_GAME'] = games[hit]
+                out = a.root if hit == 0 else os.path.join(a.root, games[hit].upper())
+                if os.path.realpath(out) != os.path.realpath(a.out):
+                    os.makedirs(out, exist_ok=True); a.out = out
+                log.write(f'the dump is {NAME} ({tid:016X}): set up in {a.out}\n'); print(f'GAME {games[hit].upper()}', flush=True)
+            elif tid and tid != PROFILE.title_id:
+                other = _game.by_title(tid)
+                name = (other.get('name') if other else name) or 'another game'
+                raise RuntimeError(f'your files are {name} ({tid:016X}), not {NAME} ({PROFILE.title_id:016X})')
+            # the game's version, checked now rather than as a failure ten minutes later in the shader steps: the code (main's build ID) must be one the profile knows
+            with open(os.path.join(exefs, 'main'), 'rb') as f: build_id = f.read(0x50)[0x40:0x50].hex()
+            builds = PROFILE.builds(); want = ', '.join(sorted(b['display'] for b in builds.values()))
+            log.write(f'main build ID {build_id}\n')   # (with the unpacker's "N updates in the files" line: which update's code was taken)
+            if build_id not in {b.get('main') for b in builds.values()}:
+                have = ''
+                try: have = open(os.path.join(ex, 'control.nacp'), 'rb').read()[0x3060:0x3070].split(b'\0')[0].decode()
+                except OSError: pass
+                raise RuntimeError(f'your files hold {NAME} {have or "of an unknown version"}, and this app needs update {want}: '
+                                   f'choose the {want} update too (a separate update file, or a dump that includes it)')
 
-        # from here the game's folder changes: it is not ready until this setup finishes (a setup stopped halfway left the old ready file, and Play then started a game
-        # with its rewritten code deleted)
-        try: os.remove(os.path.join(a.out, 'ready'))
-        except FileNotFoundError: pass
-        dst = os.path.join(a.out, 'aoc'); shutil.rmtree(dst, ignore_errors=True)
-        if os.path.isdir(aoc): shutil.move(aoc, dst)
-        aoc = dst
-        # the game's icon (home screen shortcut, launcher card, recent apps) written now, not only at the very end: a setup that stops or fails later keeps it
-        if os.path.isfile(os.path.join(ex, 'icon.jpg')): shutil.copyfile(os.path.join(ex, 'icon.jpg'), os.path.join(a.out, 'icon.jpg'))
+            # from here the game's folder changes: it is not ready until this setup finishes (a setup stopped halfway left the old ready file, and Play then started a game
+            # with its rewritten code deleted)
+            try: os.remove(os.path.join(a.out, 'ready'))
+            except FileNotFoundError: pass
+            dst = os.path.join(a.out, 'aoc'); shutil.rmtree(dst, ignore_errors=True)
+            if os.path.isdir(aoc): shutil.move(aoc, dst)
+            aoc = dst
+            # the game's icon (home screen shortcut, launcher card, recent apps) written now, not only at the very end: a setup that stops or fails later keeps it
+            if os.path.isfile(os.path.join(ex, 'icon.jpg')): shutil.copyfile(os.path.join(ex, 'icon.jpg'), os.path.join(a.out, 'icon.jpg'))
+            stage_save(a.work, unpacked={'sig': inputs_sig(a, keys, out_cli), 'files': files, 'games': games, 'out': a.out, 'game': env.get('DM_GAME')})   # step 1 is done: kept from here on
 
-        step(2)
-        pat = os.path.join(a.out, 'patched'); shutil.rmtree(pat, ignore_errors=True); os.makedirs(pat)
-        for m in PROFILE.words('modules'):
-            if os.path.isfile(os.path.join(exefs, m)):
+        # step 2 kept: the code was rewritten for this profile's modules by this patch_nso.py, and the rewritten files are all there
+        pat = os.path.join(a.out, 'patched')
+        mods = [m for m in PROFILE.words('modules') if os.path.isfile(os.path.join(exefs, m))]
+        s2 = stage_load(a.work).get('rewritten')
+        if skip1 and s2 and s2.get('sig') == rewrite_sig(PROFILE) and mods and all(os.path.isfile(os.path.join(pat, m + '.patched.bin')) for m in mods):
+            step(2, ' (kept: already rewritten)')
+        else:
+            step(2); shutil.rmtree(pat, ignore_errors=True); os.makedirs(pat)
+            for m in mods:
                 run([py, os.path.join(DM, 'tools/patch_nso.py'), os.path.join(exefs, m), pat, m], env=dict(env, DM_PATCH_TARGET='android'))
+            stage_save(a.work, rewritten={'sig': rewrite_sig(PROFILE)})   # step 2 is done
 
     if not resumed:
         step(3)
@@ -432,7 +514,7 @@ def main():
             env=dict(env, DM_NVN_CAPTURE=os.path.join(a.out, 'nvn_capture'), DM_SPLIT_TARGETED='1'))
 
         import json
-        json.dump({'out': a.out, 'game': env.get('DM_GAME'), 'games': games, 'files': files}, open(state, 'w', encoding='utf-8'))
+        json.dump({'out': a.out, 'game': env.get('DM_GAME'), 'games': games, 'files': files, 'sig': norm(step3_sig(a, keys, out_cli, PROFILE))}, open(state, 'w', encoding='utf-8'))
     step(4)
     chain = subprocess.run([py, chain_tool('dmsh_chain.py')], capture_output=True, text=True, env=env).stdout.strip()
     # The other game of the pair already set up with the same translation chain (Scarlet and Violet share every one of their 35,937 shaders; Sword and Shield most of
@@ -553,6 +635,7 @@ def main():
     open(os.path.join(a.out, 'ready'), 'w').write(chain + '\n')
     try: os.remove(state)
     except FileNotFoundError: pass
+    stage_clear(a.work)   # the setup is complete: nothing is kept for a next one
     print('DONE', flush=True)
 
 def flat_normals(a, log=None):

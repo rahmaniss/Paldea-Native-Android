@@ -67,7 +67,6 @@ app_name	Reimagined Native
 app_repo	github.com/simipoB/Arceus-Native-Android
 app_icon	d9b45a 151b2b
 android_heavy	on
-shader_nvn_capture	on
 
 # ---- NVN layout (same as Arceus, Scarlet, Violet) ----
 nvn_tex_base	0x20

@@ -19,7 +19,7 @@
 # Usage: uepak.py list <pak> <main NSO> <out tsv>                       every file in the pak: path, raw size, stored size, compression, encrypted, blocks
 #        uepak.py job <RomFS> <main NSO> <work dir>                     the shader code archives of every pak, and an Oodle job of their compressed shaders
 #        uepak.py finish <work dir> <out dir>                           after the host has run the job: the archives with every shader decoded
-import ctypes, json, os, struct, sys
+import ctypes, json, mmap, os, struct, sys   # PORTED from Peanuts: mmap (Mapped: a stored archive is read in place, never copied whole)
 
 PAK_MAGIC, ARCHIVE_VERSION = 0x5A6F12E1, 2
 JOB_MAGIC, OUT_MAGIC = 0x4a4f4d44, 0x524f4d44   # "DMOJ", "DMOR" (hle_oodle.c)
@@ -49,10 +49,15 @@ def nso_image(path):
     return bytes(img), segs[1][1], segs[2][1] + segs[2][2]
 
 class R:
-    def __init__(self, b, o=0): self.b, self.o = b, o
+    """A reader over a table from the game files (what = its name in the errors): a read past its end is the ValueError of a damaged file, not a struct.error or a short slice (PORTED from Peanuts)"""
+    def __init__(self, b, o=0, what='table'): self.b, self.o, self.what = b, o, what
+    def need(self, n):
+        if n < 0 or not 0 <= self.o <= len(self.b) - n: raise ValueError(f'{self.what}: {n:#x} bytes at {self.o:#x} do not fit in its {len(self.b):#x}')
     def take(self, fmt):
+        self.need(struct.calcsize(fmt))
         v = struct.unpack_from(fmt, self.b, self.o); self.o += struct.calcsize(fmt); return v if len(v) > 1 else v[0]
-    def raw(self, n): v = self.b[self.o:self.o + n]; self.o += n; return v
+    def raw(self, n): self.need(n); v = self.b[self.o:self.o + n]; self.o += n; return v
+    def array(self, c, n): return struct.unpack(f'<{n}{c}', self.raw(struct.calcsize(c) * n))   # n elements of struct code c, checked before unpacking
     def fstr(self):
         n = self.take('<i')
         if n < 0: return self.raw(-2 * n).decode('utf-16-le')[:-1]
@@ -115,15 +120,15 @@ class Pak:
         if e['method']: raise ValueError(f'{path} is {e["method"]}-compressed in the pak')
         return self.read_at(e['off'] + 53, e['size'], e['encrypted'])
 
-def archive(b):
-    """A shader code archive's tables: {'maps': [(first index, count)], 'shaders': [(offset, size, raw size, frequency)], 'indices': [...], 'code': start of the code}"""
-    r = R(b)
-    if r.take('<I') != ARCHIVE_VERSION: raise ValueError('not a version 2 shader code archive')
+def archive(b, what='shader code archive'):
+    """A shader code archive's tables: {'maps': [(first index, count)], 'shaders': [(offset, size, raw size, frequency)], 'indices': [...], 'code': start of the code}; what names it in errors"""
+    r = R(b, what=what)
+    if r.take('<I') != ARCHIVE_VERSION: raise ValueError(f'{what}: not a version 2 shader code archive')
     nmap = r.take('<I'); r.raw(20 * nmap); nsh = r.take('<I'); r.raw(20 * nsh)
     maps = [r.take('<IIII')[:2] for _ in range(r.take('<I'))]
     shaders = [r.take('<QIIB') for _ in range(r.take('<I'))]
     r.raw(16 * r.take('<I'))
-    n = r.take('<I'); indices = list(struct.unpack_from(f'<{n}I', b, r.o)); r.o += 4 * n
+    indices = list(r.array('I', r.take('<I')))
     return dict(maps=maps, shaders=shaders, indices=indices, code=r.o)
 
 def decoded_archive(b, raws):
@@ -188,11 +193,71 @@ def lslg(s):
     u32 control length and the control section (0x880 bytes), and a short tail (24 or 29 bytes). → (tag, control section, code area), or None if the layout differs"""
     if s[:4] != b'LSLG': return None
     k = s.find(b'\x34\x12\x76\x98')
-    if k < 8: return None
+    if k < 8 or k + 0x708 > len(s): return None   # PORTED from Peanuts: the control section's code length (+0x704) must lie inside the record
     nctl, ncode = struct.unpack_from('<I', s, k - 4)[0], struct.unpack_from('<I', s, k + 0x704)[0]
     c = k - 4 - ncode
     if c < 4 or struct.unpack_from('<I', s, c - 4)[0] != ncode or k + nctl > len(s): return None
     return s[4:6].decode('latin1'), s[k:k + nctl], s[c:c + ncode]
+
+# ---- LZ4 shader code archives read in place (PORTED from Peanuts' lz4_raw / lz4_records; DRAGON QUEST VII Reimagined) ----
+# Unreal Engine 4.27's two stored archives (ShaderArchive-Global-SF_GLSL_SWITCH, ShaderArchive-DOLL_Chunk0-SF_GLSL_SWITCH) hold every shader as one LZ4 block of an LSLG record. Peanuts' lz4_records yields
+# None-on-failure (NotLz4) so a caller may retry with Oodle; this form has no retry: a shader that is not a whole LSLG record after LZ4 is an error naming the archive and the shader.
+LZ4_RATIO = 255   # the most an LZ4 block expands (Peanuts): a match-length byte of 255 adds 255 output bytes for one input byte
+
+def lz4_raw(b, k, where):
+    """The raw size of an LZ4 block, checked before lz4.block.decompress allocates it: a size from a damaged file can be up to 2^64"""
+    if k > LZ4_RATIO * len(b): raise ValueError(f'{where}: an LZ4 block of {len(b):#x} bytes cannot hold {k:#x}')
+    return k
+
+def lz4_shader_records(b, a, what):
+    """(index, LSLG record bytes, frequency) of every shader of archive a (archive(b)), in entry order. A stored shader (size == raw) is taken as is. Raises ValueError for a shader that runs past the
+    archive, is not an LZ4 block of its raw size, or does not start with LSLG; never skips one"""
+    import lz4.block
+    for i, (off, size, raw, fr) in enumerate(a['shaders']):
+        at = a['code'] + off
+        if at + size > len(b): raise ValueError(f'{what}: shader {i} ({size:#x} bytes at {at:#x}) runs past the end of the archive ({len(b):#x})')
+        c = bytes(b[at:at + size])
+        if size != raw:
+            try: c = lz4.block.decompress(c, uncompressed_size=lz4_raw(c, raw, f'{what}: shader {i}'))
+            except lz4.block.LZ4BlockError as e: raise ValueError(f'{what}: shader {i} is not an LZ4 block ({e})') from None
+            if len(c) != raw: raise ValueError(f'{what}: shader {i} decodes to {len(c):#x} bytes, the archive says {raw:#x}')
+        if c[:4] != b'LSLG': raise ValueError(f'{what}: shader {i} is not an LSLG record')
+        yield i, c, fr
+
+class Mapped:
+    """A byte range of a file mapped read-only (view: a memoryview of it): the archive tables and each shader are read from the pak in place"""
+    def __init__(self, path, start, size):
+        self.f = open(path, 'rb')
+        if start < 0 or start + size > os.fstat(self.f.fileno()).st_size: self.f.close(); raise ValueError(f'{path}: {size:#x} bytes at {start:#x} run past the end of the file')
+        self.mm = mmap.mmap(self.f.fileno(), 0, access=mmap.ACCESS_READ); self.whole = memoryview(self.mm); self.view = self.whole[start:start + size]
+    def close(self):
+        for x in (self.view, self.whole, self.mm, self.f):
+            try: x.release() if isinstance(x, memoryview) else x.close()
+            except (BufferError, ValueError): pass
+
+def pak_archives(pakdir, names):
+    """{archive file name: Mapped} for the shader code archives `names` that the paks directly in pakdir hold stored (the index is not encrypted: DQ7's is not). Raises ValueError for an encrypted or
+    compressed one, or a name two paks hold. Names no pak holds are left out of the result (the caller names them)"""
+    out = {}
+    try:
+        for fn in sorted(f for f in os.listdir(pakdir) if f.endswith('.pak')):
+            path = os.path.join(pakdir, fn)
+            with open(path, 'rb') as f: enc = footer(f)[0]
+            if enc: raise ValueError(f'{path}: the index is encrypted, and this split has no key for it')
+            p = Pak(path)
+            try:
+                for name in sorted(p.files):
+                    base = name.rsplit('/', 1)[-1]
+                    if base not in names: continue
+                    if base in out: raise ValueError(f'{path}: {base} is also in another pak of {pakdir}')
+                    e = p.entry(name)
+                    if e['method'] or e['encrypted']: raise ValueError(f'{path}: {name} is {e["method"] or "encrypted"} in the pak, and is read stored only')
+                    out[base] = Mapped(path, e['off'] + 53, e['size'])
+            finally: p.f.close()
+    except BaseException:
+        for m in out.values(): m.close()
+        raise
+    return out
 
 if __name__ == '__main__':
     cmd = sys.argv[1] if len(sys.argv) > 1 else ''

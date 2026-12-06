@@ -29,6 +29,7 @@
 # Usage: shader_split.py <RomFS dir> <ExeFS main> <output package dir> <output map> <output answer table> [<output pair table>]   (decompressing main needs lz4: run with dm's venv python)   Environment J=concurrency (default 8)
 #   With an update: give RomFS and main as comma-separated lists (base game first, e.g. data/v0/RomFS,data/v327680/RomFS); the output is the union of both versions (see main())
 #   Unity type trees need Unity's common string table, which is taken from the first main
+#   A profile whose shader_map.tsv names only /ue_shaders/ archives (DRAGON QUEST VII Reimagined) with DM_SPLIT_TARGETED=1 takes the strict path (strict_ue_split): no RomFS scan, no fallback, an error unless its tables are the profile's
 # Pair table: (vertex key, pixel key) of every BNSH variation (every Unity program); dmsh_build uses it to give vertex shaders the outputs their pixel shaders read but they do not write (see dmsh_build.py vs_pad)
 import collections, concurrent.futures as cf, hashlib, json, os, re, struct, subprocess, sys, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../games')); import game as _game
@@ -70,7 +71,7 @@ def same_shader(a, b):
 
 def check(where, st, ctl, code):
     """control section and code area consistent; returns the reason if not"""
-    if ctl[:4] != CTL_MAGIC or len(ctl) < ctl_len(ctl): return 'bad control section'
+    if ctl[:4] != CTL_MAGIC or len(ctl) < 0x24 or len(ctl) < ctl_len(ctl): return 'bad control section'   # PORTED from Peanuts: < 0x24 (ctl_len reads control +0x20) before ctl_len
     # a compute code area may have no header (SDK 10's Super Mario 3D World + Bowser's Fury and D2R: instructions start at +0; dmsh_build strips only a 0x12345679 header)
     if st == 'cs' and code[:4] in (CS_MAGIC, GFX_MAGIC) and code[:4] != CS_MAGIC or st != 'cs' and code[:4] != GFX_MAGIC: return 'code area header magic does not match the stage'
     if struct.unpack_from('<I', ctl, 0x704)[0] != len(code): return 'control +0x704 does not match the code area length'
@@ -748,6 +749,92 @@ def pmap(J, fn, items, initargs):   # fn over items in J worker processes, resul
         return out
     with cf.ProcessPoolExecutor(J, initializer=_pool_init, initargs=initargs) as ex: return list(ex.map(fn, items, chunksize=16))
 
+# ---- Strict targeted split of Unreal shader code archives (DRAGON QUEST VII Reimagined; PORTED from Peanuts' targeted path) ----
+# The profile's shader_map.tsv names every shader's source as /ue_shaders/<archive>.ushaderbytecode#UE<index>: a profile whose sources are only these is split from those archives and nothing else.
+# They are read from the stored archives in the pak that sits beside the profile's romfs_marker (LZ4, uepak.lz4_shader_records), the RomFS is not walked, main is only read for its build ID, and the three
+# tables are compared with the profile's: anything missing, malformed or different is an error ([RED], exit 1), never a fallback to a scan of the RomFS files and never a partial success.
+UE_SRC = '/ue_shaders/'
+
+def profile_ue_archives():
+    """{archive file name: highest #UE index its rows name} when every shader row of the profile's shader_map.tsv has a /ue_shaders/ source, else None (any other kind of profile)"""
+    mp = str(GAME.table('shader_map.tsv'))
+    if not os.path.isfile(mp): return None
+    out = {}
+    with open(mp, encoding='utf-8') as f:
+        for ln in f:
+            c = ln.rstrip('\n').split('\t')
+            if len(c) < 5 or not c[0].endswith('.bin'): continue
+            if not c[4].startswith(UE_SRC): return None
+            name, sep, n = c[4][len(UE_SRC):].partition('#UE')
+            if not sep or not n.isdigit() or not name.endswith('.ushaderbytecode'): red(f'shader_map.tsv: source {c[4]!r} is not <archive>.ushaderbytecode#UE<index>')
+            out[name] = max(out.get(name, -1), int(n))
+    return out or None
+
+def main_build_id(path):
+    """The build ID of an NSO (ExeFS main): header +0x40, 16 bytes (the same read as setup_game.py's version check)"""
+    try:
+        with open(path, 'rb') as f: h = f.read(0x50)
+    except OSError as e: red(f'cannot read main {path}: {e}')
+    if h[:4] != b'NSO0': red(f'{path} is not an NSO: this split checks the game build from the header of the extracted ExeFS main')
+    return h[0x40:0x50].hex()
+
+def strict_ue_split(archives, romfs, mainnso, pkg, mapout, factsout, pairsout):
+    import uepak
+    t0 = time.time(); name = GAME.get('name', GAME.id)
+    if not pairsout: red(f'{name}: the pair table output is required (the profile\'s shader_pairs.tsv is compared)')
+    for t in ('shader_map.tsv', 'shader_facts.tsv', 'shader_pairs.tsv'):
+        if not os.path.isfile(str(GAME.table(t))): red(f'{name}: the profile has no {t}, which this split compares its output with')
+    if not os.path.isdir(romfs): red(f'the RomFS directory {romfs} does not exist')
+    # identity: the build of main must be one the profile's shader tables were made from (shader_versions), and the dump's title the profile's
+    versions = GAME.words('shader_versions', '')
+    known = {b['main']: b['display'] for v, b in GAME.builds().items() if 'main' in b and (not versions or v in versions)}
+    if not known: red(f'{name}: the profile has no build row for its shader_versions ({" ".join(versions) or "none"})')
+    bid = main_build_id(mainnso)
+    if bid not in known: red(f'{name}: main\'s build {bid} is not a build the profile\'s shader tables were made from ({", ".join(f"{d} = {m}" for m, d in sorted(known.items()))}); this split takes no other build')
+    nacp = os.path.join(os.path.dirname(os.path.abspath(romfs)), 'control.nacp')
+    if os.path.isfile(nacp):
+        with open(nacp, 'rb') as f: raw = f.read(0x3040)
+        tid = struct.unpack_from('<Q', raw, 0x3038)[0] if len(raw) >= 0x3040 else None
+        if tid is not None and tid != GAME.title_id: red(f'control.nacp holds title {tid:016X}, the profile is {GAME.title_id:016X} ({name})')
+    print(f'targeted split: {name}, main build {bid} (version {known[bid]})', flush=True)
+    # where: the pak beside the profile's romfs_marker; only that folder's paks are opened, no other RomFS file is read
+    marker = GAME.get('romfs_marker', '')
+    if not marker: red(f'{name}: the profile has no romfs_marker, which says where its Unreal paks are')
+    marker_path = os.path.join(romfs, *marker.split('/'))
+    if not os.path.isfile(marker_path): red(f'{marker} is not in {romfs}: these are not the RomFS files of {name}')
+    pakdir = os.path.dirname(marker_path)
+    try: views = uepak.pak_archives(pakdir, set(archives))
+    except (OSError, ValueError, struct.error) as e: red(f'{pakdir}: {e}')
+    try:
+        missing = sorted(set(archives) - set(views))
+        if missing: red(f'the paks in {pakdir} do not hold {", ".join(missing)}, which the profile\'s shader_map.tsv names; no other file is searched')
+        keys, counts = {}, {}
+        for an in sorted(archives):   # the order the NSP script's decoded folder lists them (Global after DOLL): the last copy of a key is the one kept
+            label = UE_SRC + an; view = views[an].view
+            try: a = uepak.archive(view, label)
+            except (ValueError, struct.error) as e: red(f'{label}: {e}')
+            counts[an] = len(a['shaders'])
+            if archives[an] >= counts[an]: red(f'{label}: the profile names shader #UE{archives[an]}, the archive has {counts[an]:,} shaders')
+            try:
+                for i, rec, fr in uepak.lz4_shader_records(view, a, label):
+                    r = uepak.lslg(rec)
+                    if not r: red(f'{label}: shader {i} is an LSLG record whose layout is not read')
+                    tag, ctl, code = r; st = UE_TAG.get(tag)
+                    if not st or uepak.FREQ.get(fr) != st: red(f'{label}: shader {i} has tag {tag} but frequency {fr}')
+                    if ctl[4:8] == b'\xc9\0\0\0': red(f'{label}: shader {i} has an NVN2 control section, whose key Peanuts hashes differently (key_ctl); that is not ported, and this profile has none')
+                    why = check(label, st, ctl, code)
+                    if why: red(f'{label}: shader {i} ({st}): {why}')
+                    keys[skey(ctl, code)] = (f'{label}#UE{i}', st, ctl, code)   # last_entries: the last copy of a key stays
+            except (ValueError, struct.error) as e: red(str(e))
+    finally:
+        for m in views.values(): m.close()
+    print('unreal archives: ' + ', '.join(f'{an} {n:,} shaders' for an, n in sorted(counts.items())) + f'; {len(keys):,} distinct keys; decoded in {time.time() - t0:.1f} s', flush=True)
+    per_src = collections.Counter(group(v[0]) for v in keys.values())
+    emit(keys, set(), per_src, pkg, mapout, factsout, pairsout, True)   # no '#var' in a UE source: no variation pairs, only the separable ones (Unreal pairs its shaders at draw time)
+    why = profile_differs(mapout, factsout, pairsout)
+    if why: red(f'{name}: {why}; no other file is scanned instead')
+    print(f'targeted split: its tables are the profile\'s, byte for byte ({time.time() - t0:.1f} s)', flush=True)
+
 class Untargeted(Exception): pass   # the targeted scan cannot be taken (the reason is the message)
 NOT_ROMFS = ('/glslc_capture/', '/ue_shaders/', '/nvn_capture/', '/nvn_shdump')   # map sources that are no RomFS file (main's have no leading '/')
 
@@ -789,6 +876,10 @@ def profile_differs(mapout, factsout, pairsout):
 def main():
     mapout, factsout = sys.argv[4:6]; pairsout = sys.argv[6] if len(sys.argv) > 6 else None
     if os.environ.get('DM_SPLIT_TARGETED') == '1':
+        archives = profile_ue_archives()   # a profile of Unreal shader code archives only (DRAGON QUEST VII Reimagined): strict, no fallback to a scan of the RomFS
+        if archives:
+            if len(sys.argv) < 6 or ',' in sys.argv[1] or ',' in sys.argv[2]: red('usage: shader_split.py <RomFS dir> <ExeFS main> <package dir> <map> <facts> <pairs> (one RomFS and one main: this profile is split from its archives only)')
+            strict_ue_split(archives, sys.argv[1], sys.argv[2], sys.argv[3], mapout, factsout, pairsout); return
         try:
             scan(True); why = profile_differs(mapout, factsout, pairsout)
         except Untargeted as e: why = str(e)
@@ -863,26 +954,30 @@ def scan(targeted=False):
                 if not same_shader(keys[key][2:4], v[2:4]): red(f'key {key} is the same but the control section or code area differs ({v[0]} / {keys[key][0]})')
                 continue
             keys[key] = v; per_src[group(v[0])] += 1
-    if SEPARABLE:
+    emit(keys, pairs, per_src, pkg, mapout, factsout, pairsout)
+
+def emit(keys, pairs, per_src, pkg, mapout, factsout, pairsout, separable=None):
+    """The package, map, facts and pair tables of the merged shaders (keys: {key: (where, stage, control, code)}); the scan's tail, shared with strict_ue_split. separable: None = the profile's shader_separable"""
+    if SEPARABLE if separable is None else separable:
         sp, cover = separable_pairs(keys); pairs |= sp
         print(f'single-stage programs: every vertex shader is paired with a cover of {len(cover)} pixel shader(s) ({" ".join(cover)})')
     os.makedirs(pkg, exist_ok=True)
     for f in os.listdir(pkg):
         if f.endswith('.bin'): os.unlink(os.path.join(pkg, f))
-    recs = collections.defaultdict(list); rows = []; facts = {}; stat = collections.Counter()
+    outs, cnt = {}, collections.Counter(); rows = []; facts = {}; stat = collections.Counter()   # the package is written as it is made, not held in memory whole
     for key in sorted(keys, key=lambda k: (group(keys[k][0]), keys[k][0], k)):   # the same input gives byte-identical output
         where, st, ctl, code = keys[key]
         name = f'{st}_{group(where)}.bin'
         rec = bytearray(b'BTCDBTCD' + bytes(0x30)); struct.pack_into('<2I', rec, 0x28, len(ctl), len(code)); rec += code + ctl
         if rec.find(CTL_MAGIC) != 0x38 + len(code): red(f'key {key}: the control magic appears in the code area, dmsh_build would split the record wrongly')
         if rec.count(b'BTCDBTCD') != 1: red(f'key {key}: the record separator appears inside the record')
-        rows.append((name, len(recs[name]), STAGE_NAME[st], key, where)); recs[name].append(bytes(rec)); stat[st] += 1
+        if name not in outs: outs[name] = open(os.path.join(pkg, name), 'wb')
+        rows.append((name, cnt[name], STAGE_NAME[st], key, where)); cnt[name] += 1; outs[name].write(rec); stat[st] += 1
         if st == 'cs':
             x, y, z = struct.unpack_from('<3I', ctl, 0x748); sh = struct.unpack_from('<I', ctl, 0x754)[0]
             if not x * y * z: red(f'compute shader {key}: control +0x748 thread group is 0 ({where})')
             facts[key] = {'local': [x, y, z], 'shared': (sh + 15) // 16 * 16}
-    for name, rr in recs.items():
-        with open(os.path.join(pkg, name), 'wb') as f: f.write(b''.join(rr))
+    for f in outs.values(): f.close()
     with open(mapout, 'w') as f:
         kinds = ' / '.join(k for k, hit in (('BNSH / BAHS', any('#BNSH@' in r[4] or '#BAHS@' in r[4] for r in rows)), ('Unity Shader', any('#var' in r[4] and '#BNSH@' not in r[4] and '#MSHD#' not in r[4] and '#SDF#' not in r[4] for r in rows)),
                                             ('MSHD', any('#MSHD#' in r[4] for r in rows)), ('GLSLC', any('#GLSLC@' in r[4] for r in rows)), ('RE Engine SDF', any('#SDF#' in r[4] for r in rows)),
