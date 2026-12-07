@@ -44,17 +44,11 @@ def chain_tool(name):
 # that step is complete (a stop in the middle of a step leaves no mark: that step runs again, whole). A mark holds a fingerprint of what the step depends on, and is used only when the fingerprint
 # is the same now: step 1: the chosen dump files (path, size, time), prod.keys, nx_extract, where the game goes; step 2: patch_nso.py, the profile's game.tsv and its modules. Step 3's own mark
 # is resume.json (below), with the same kind of fingerprint added: the scan of the shaders is kept only for the same dump, tools and profile tables. Step 4 and 5 keep their translation (translation_kept).
-def stat_sig(path):
-    """[size, modified time] of a file, or None: a dump is far too big to read through twice"""
-    try: st = os.stat(path)
-    except (OSError, TypeError): return None
-    return [st.st_size, int(st.st_mtime)]
-
 def file_sig(path):
-    """[size, SHA-1] of a script or table, [size, modified time] of a big file (a binary tool), or None when there is no such file"""
+    """[size, SHA-1] of a script or table (only its size for a file over 16 MB), or None when there is no such file. No file time anywhere: a file copied again is the same file"""
     try:
         st = os.stat(path)
-        if st.st_size > 16 << 20: return [st.st_size, int(st.st_mtime)]
+        if st.st_size > 16 << 20: return [st.st_size]
         with open(path, 'rb') as f: return [st.st_size, hashlib.sha1(f.read()).hexdigest()]
     except (OSError, TypeError): return None
 
@@ -62,8 +56,12 @@ def norm(x): return json.loads(json.dumps(x))   # what a mark reads back as (lis
 
 def inputs_sig(a, keys, out_cli):
     """What step 1 (the unpacking) depends on"""
-    return norm({'files': [[f, stat_sig(f)] for f in [a.base, a.update] + list(a.dlc) if f], 'keys': file_sig(keys), 'nx': file_sig(os.path.join(a.bin, 'nx_extract')),
-                 'damaged': bool(a.allow_damaged), 'root': a.root, 'games': a.games, 'out': out_cli})
+    return norm({'damaged': bool(a.allow_damaged), 'root': a.root, 'games': a.games, 'out': out_cli})   # (not the dump files' path, size or time, nor the keys, nor the unpacker's own file: a dump copied again is the same dump)
+
+def same_sig(stored, now):
+    """Fingerprints are equal, not counting the entries marks of an earlier version of this script hold for the dump files, the keys and the unpacker ('files', 'keys', 'nx')"""
+    def clean(x): return {k: clean(v) for k, v in x.items() if k not in ('nx', 'files', 'keys')} if isinstance(x, dict) else x
+    return clean(stored) == clean(now)
 
 def rewrite_sig(profile):
     """What step 2 (the rewritten code) depends on"""
@@ -337,8 +335,12 @@ def main():
         st0 = read_json(state)
         try: prof0 = _game.load(st0['game']) if st0.get('game') else PROFILE
         except SystemExit: prof0 = None
-        if prof0 is not None and st0.get('sig') == norm(step3_sig(a, keys, out_cli, prof0)) and os.path.isfile(os.path.join(a.work, 'shader_map.found.tsv')): want_resume = True; log.write('the last setup of these files got through the shader scan: it goes on from there\n')
-    if want_resume and os.path.isfile(state) and (a.shaders_only or os.path.isfile(os.path.join(ex, 'ExeFS', 'main'))) and os.path.isdir(os.path.join(S, 'shader_pkg')):
+        if prof0 is not None and same_sig(st0.get('sig'), norm(step3_sig(a, keys, out_cli, prof0))) and os.path.isfile(os.path.join(a.work, 'shader_map.found.tsv')): want_resume = True; log.write('the last setup of these files got through the shader scan: it goes on from there\n')
+    # what steps 1-3 left that a retry needs: the files they were made from, the rewritten code, the scan's tables. The unpacked folders (extract/) and the scan's package (shader_pkg/) are not
+    #   among them: the app frees both when it starts again, and a retry unpacks the dump again (nothing else) and makes the package again only if the translation still needs it
+    st_r = read_json(state) if want_resume else {}
+    resumable = bool(st_r) and (a.shaders_only or (os.path.isfile(os.path.join(st_r.get('out') or '', 'patched', 'main.patched.bin')) and os.path.isfile(os.path.join(a.work, 'shader_map.found.tsv'))))
+    if want_resume and os.path.isfile(state) and resumable:
         import json
         st = json.load(open(state, encoding='utf-8'))
         a.out = st['out']; games = st['games']; files = st['files']
@@ -348,6 +350,29 @@ def main():
         exefs, romfs, pkg, pat = os.path.join(ex, 'ExeFS'), os.path.join(ex, 'RomFS'), os.path.join(S, 'shader_pkg'), os.path.join(a.out, 'patched')
         if a.shaders_only: romfs = os.path.join(a.out, 'RomFS')   # (a shaders-only update reads the game's own RomFS: nothing was unpacked)
         resumed = True; log.write(f'== {time.strftime("%H:%M:%S")} resumed after a stop: steps 1-3 kept, the translation goes on\n')
+        def ex_usable():   # the unpacked folders are there, and main is a build this game's profile knows (not another game's, not a half unpacking)
+            try:
+                with open(os.path.join(exefs, 'main'), 'rb') as f: kb = f.read(0x50)[0x40:0x50].hex()
+            except OSError: return False
+            return os.path.isdir(romfs) and kb in {b.get('main') for b in PROFILE.builds().values()}
+        if not a.shaders_only and not ex_usable():
+            # the unpacked folders are gone: the dump is unpacked again, and that is all that is redone (the rewritten code, the scan and the translation are kept)
+            step(1, ' (unpacking again: its folder was deleted)')
+            files = [f for f in [a.base, a.update] + list(a.dlc) if f]   # the files chosen now (copied again, maybe: no check of their path, size or time)
+            if not files: raise RuntimeError('the unpacked game was deleted: choose your game files again, then set up again')
+            shutil.rmtree(ex, ignore_errors=True); tmp_aoc = os.path.join(a.work, 'aoc'); shutil.rmtree(tmp_aoc, ignore_errors=True)   # (the DLC is already in the game's folder: the unpacker's copy is thrown away)
+            try: need = sum(os.path.getsize(f) for f in files) + (1 << 30); free = shutil.disk_usage(a.work).free
+            except OSError: need = free = 0
+            if need and free < need:
+                raise RuntimeError(f'not enough free storage: the setup needs about {need / (1 << 30):.1f} GB free and the phone has {free / (1 << 30):.1f} GB. '
+                                   'Free some space (or delete files you copied into the app), then set up again')
+            run([tool('nx_extract'), keys, files[0], '-', ex, '--aoc-dir', tmp_aoc] + [x for f in files[1:] for x in ('--more', f)] + (['--allow-damaged'] if a.allow_damaged else []))
+            shutil.rmtree(tmp_aoc, ignore_errors=True)
+            if not os.path.isfile(os.path.join(exefs, 'main')): raise RuntimeError(f'the dump has no main module: is it {NAME}?')
+            with open(os.path.join(exefs, 'main'), 'rb') as f: bid = f.read(0x50)[0x40:0x50].hex()
+            if bid not in {b.get('main') for b in PROFILE.builds().values()}: raise RuntimeError(f'the dump unpacked again holds main build {bid}, which is not one {NAME} knows: it is not the dump of the first unpacking')
+            log.write(f'unpacked again (main build {bid}); steps 2 and 3 kept\n')
+            step(2, ' (kept)'); step(3, ' (kept)')
     # --shaders-only: an app version whose shader translation changed needs only steps 3-6. The game set up before already holds what they read: RomFS/ (moved there
     #   at the end of that setup) and the rewritten main (patched/main.patched.bin: the decompressed image with only its code rewritten, so the shaders embedded in its
     #   data are the dump's own). No dump, no keys, nothing unpacked: the player is not asked for anything (before, every such update meant choosing the files and
@@ -427,7 +452,12 @@ def main():
     elif not resumed:
         # step 1 kept: the dump was unpacked by an earlier run of these same files (stages.json), and nothing in it has changed
         s1 = stage_load(a.work).get('unpacked')
-        skip1 = bool(s1 and a.base and s1.get('sig') == inputs_sig(a, keys, out_cli) and os.path.isfile(os.path.join(ex, 'ExeFS', 'main')) and os.path.isdir(os.path.join(ex, 'RomFS')))
+        skip1 = bool(s1 and a.base and same_sig(s1.get('sig'), inputs_sig(a, keys, out_cli)) and os.path.isfile(os.path.join(ex, 'ExeFS', 'main')) and os.path.isdir(os.path.join(ex, 'RomFS')))
+        if skip1:   # only its main's build is looked at: one this game's profile knows (not another game's unpacked folder)
+            try:
+                with open(os.path.join(ex, 'ExeFS', 'main'), 'rb') as f: kb = f.read(0x50)[0x40:0x50].hex()
+                skip1 = kb in {b.get('main') for b in _game.load(s1['game']).builds().values()} if s1.get('game') else kb in {b.get('main') for b in PROFILE.builds().values()}
+            except (OSError, SystemExit): skip1 = False
         if skip1:
             files, games, a.out = s1['files'], s1['games'], s1['out']
             if s1.get('game'): PROFILE = _game.load(s1['game']); NAME = PROFILE.get('name'); env['DM_GAME'] = os.environ['DM_GAME'] = s1['game']
@@ -598,6 +628,12 @@ def main():
             print(f'STEP 4/{len(steps)} {steps[3]} (kept: all {len(found_keys):,} already translated)', flush=True)
             built = os.path.join(cache, 'b-' + chain); same = {}
         else:
+            if not os.path.isdir(pkg):   # the scan's package was freed (cleanLeftovers): made again, from the unpacked game, because this translation needs it
+                if PROFILE.get('shader_oodle', 'off') == 'on': raise RuntimeError('the shader package of the scan is gone, and this game needs its scan again: tap Set up again')
+                log.write('the scan\'s shader package is gone: made again for the translation\n')
+                run([py, os.path.join(DM, 'gfx/tools/shader_split.py'), romfs, main_src or os.path.join(exefs, 'main'), pkg,
+                     os.path.join(a.work, 'shader_map.found.tsv'), os.path.join(a.work, 'shader_facts.found.tsv'), os.path.join(a.work, 'shader_pairs.found.tsv')],
+                    env=dict(env, DM_NVN_CAPTURE=os.path.join(a.out, 'nvn_capture'), DM_SPLIT_TARGETED='1'))
             stop = threading.Event(); found = os.path.join(a.work, 'shader_map.found.tsv'); same = {}
             # each distinct program translated once (distinct_shaders), with DM_SETUP_DEDUP=1 only: OFF by default. It gives the same pack, but a full PC setup of Shield
             #   (22 translators, 2026-11-22) took 75 min with it against 7 min without, twice in either order; why the shader build is that much slower on the shorter

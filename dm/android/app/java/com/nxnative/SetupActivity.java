@@ -428,9 +428,13 @@ public final class SetupActivity extends Activity {
     //   (#262, an S25+: 10,000 small files written in 0.5 s in private storage, 26 s in shared storage; the setup writes about 130,000). The same partition: no less room
     static File scratchDir(Context c, File game) { return new File(new File(c.getNoBackupFilesDir(), "setup_scratch"), game.getName()); }
     private static long treeSize(File f) { if (f.isFile()) return f.length(); long s = 0; File[] k = f.listFiles(); if (k != null) for (File c : k) s += treeSize(c); return s; }
-    // What a setup that stopped leaves behind (#47: 26 GB for a 10 GB game): its unpacked game in setup_work (about 12 GB; any later setup unpacks the game again, so it
-    //   is never read once the app has restarted) and its scan, and the loose shader folder (vk/) of setups made before the shader pack. Not while a setup runs, nor
-    //   within 10 minutes of its log changing (a setup still going); a translation a later "Set up again" can keep (translated.json, setup_game.py) stays
+    // What a setup that stopped leaves behind (#47: 26 GB for a 10 GB game): its unpacked game in setup_work (about 12 GB) and its scan, and the loose shader folder (vk/) of setups
+    //   made before the shader pack. Not while a setup runs, nor within 10 minutes of its log changing (a setup still going); a translation a later "Set up again" can keep
+    //   (translated.json, setup_game.py) stays, and so does the unpacked game while setup_game.py's stages.json says it is unpacked (the setup goes on from it instead of unpacking
+    //   again; a completed setup, or Clear, removes stages.json), and an uncompressed pack that is complete (shaders.raw.pak.ok)
+    private static boolean unpackKept(File work) {   // (no look at the dump files: a player may delete them once the game is unpacked, and choose them again if the unpacking is lost)
+        return new File(work, "stages.json").isFile() && new File(work, "extract/ExeFS/main").isFile();
+    }
     private void cleanLeftovers() {
         if (running) return;
         final List<File> dirs = new ArrayList<>(); File root = GameSettings.root(this); List<String[]> gs = GameSettings.games(this);
@@ -444,8 +448,10 @@ public final class SetupActivity extends Activity {
                 List<File> w = new ArrayList<>();
                 for (File d : new File[] { work, scratchDir(this, game) }) { File[] k = d.listFiles(); if (k != null) w.addAll(Arrays.asList(k)); }
                 for (File f : w) { String n = f.getName();
-                    boolean drop = n.equals("extract") || n.equals("shader_pkg") || n.equals("cas") || n.equals("aoc") || n.startsWith("dmsh_")
-                        || n.equals("shaders.raw.pak") || n.equals("shaders.new.pak") || (!keepXlate && (n.equals("vk") || n.equals("shader_cache")));
+                    boolean keepUnpacked = n.equals("extract") && unpackKept(work);   // (a stopped setup goes on from its unpacked game: setup_game.py stages.json)
+                    boolean keepRaw = n.equals("shaders.raw.pak") && new File(f.getParentFile(), "shaders.raw.pak.ok").isFile();   // (a packing that finished: only its compression did not)
+                    boolean drop = !keepUnpacked && !keepRaw && (n.equals("extract") || n.equals("shader_pkg") || n.equals("cas") || n.equals("aoc") || n.startsWith("dmsh_")
+                        || n.equals("shaders.raw.pak") || n.equals("shaders.new.pak") || (!keepXlate && (n.equals("vk") || n.equals("shader_cache"))));
                     if (drop && !running) { freed += treeSize(f); deleteTree(f); } }
                 // what v0.69-v0.76's fast setup left for its background part (rest.json, rest/): nothing reads it any more, and a full Set up translates those shaders
                 for (String n : new String[] { "rest.json", "rest", "game_running" }) { File f = new File(game, n); if (f.exists() && !running) { freed += treeSize(f); deleteTree(f); } }
@@ -457,6 +463,7 @@ public final class SetupActivity extends Activity {
         }).start();
     }
     private void refresh() {
+        if (!running) saveChosen();
         if (driverText != null) { String d = envGet("DM_VK_DRIVER"); driverText.setText(d.isEmpty() ? T.t(this, "the phone's own Vulkan driver") : new File(d).getParentFile().getName() + " (" + new File(d).getName() + ")");
                                   if (maliBox != null) maliBox.setVisibility(MaliDriver.isPanvk(d) ? android.view.View.VISIBLE : android.view.View.GONE); }
         if (!running) { List<String> n = new ArrayList<>(); for (String g : games) n.add("✓ " + new File(g).getName());
@@ -580,11 +587,30 @@ public final class SetupActivity extends Activity {
         if (running) return;
         for (File f : importedGames) f.delete();
         importedGames.clear(); games.clear(); status.setText(""); refresh();
+        { File work = new File(gameDir(), "setup_work"); new File(work, "stages.json").delete(); new File(work, "resume.json").delete(); }   // Clear starts over: what an earlier setup finished is not taken for these files
     }
     // copies made for an earlier setup that did not finish (the app closed, the setup failed): chosen again rather than left taking space
     private File importDir() { return new File(GameSettings.root(this), "imported"); }
+    // The files chosen from the phone's own storage (read in place, not copied into importDir) are kept in chosen_games.txt, so a setup that stopped can be set up again after the app was closed:
+    //   the Set up button needs files chosen, and the list used to be empty again at every start
+    private File chosenFile() { return new File(GameSettings.root(this), "chosen_games.txt"); }
+    private String chosenSaved = "";
+    private String chosenText() { StringBuilder b = new StringBuilder(); String imp = importDir().getPath() + File.separator; for (String p : games) if (!p.startsWith(imp)) b.append(p).append('\n'); return b.toString(); }
+    private void restoreChosen() {
+        File f = chosenFile(); if (!f.isFile()) return;
+        try (BufferedReader r = new BufferedReader(new FileReader(f))) {
+            for (String p; (p = r.readLine()) != null; ) { p = p.trim(); File g = new File(p); if (!p.isEmpty() && g.isFile() && g.canRead() && !games.contains(p)) games.add(p); }
+        } catch (IOException e) { }
+        chosenSaved = chosenText();
+    }
+    private void saveChosen() {
+        String t = chosenText(); if (t.equals(chosenSaved)) return;
+        File f = chosenFile();
+        try { if (t.isEmpty()) f.delete(); else try (FileWriter w = new FileWriter(f)) { w.write(t); } chosenSaved = t; } catch (IOException e) { }
+    }
     private void restoreImported() {
         if (running) return;
+        restoreChosen();
         File[] fs = importDir().listFiles(); if (fs == null) return;
         for (File f : fs) { if (!f.isFile() || f.length() == 0) { f.delete(); continue; } if (!games.contains(f.getPath())) { games.add(f.getPath()); importedGames.add(f); } }
     }
