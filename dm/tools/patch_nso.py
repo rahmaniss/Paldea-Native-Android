@@ -236,6 +236,17 @@ CUTS = {
     (0x1423fc, '08fca752', '087ca052', 'AddressRegionManager constructor: node area limit mov w8,#0x3fe00000 → mov w8,#0x3e00000'),
     (0x142468, '09fca752', '097ca052', 'AddressRegionManager constructor: length of the node area registered as an occupied region mov w9,#0x3fe00000 → mov w9,#0x3e00000'),
   ],
+  # DRAGON QUEST VII Reimagined 1.2.0 (Unreal Engine 4.27) main: GCreateMalloc (main+0x32758b0) mallocs the allocator on the first allocation and constructs an FMallocBinned3 in it
+  # (main+0x32758dc bl 0x291714), whose 37 GB of pools no phone can give. The call is cut; observation gate OBS_UE_MALLOC (OBS below) is on it, x0 = the new object, and the host puts its
+  # allocator's vtable in there (dm/host/hle_uemalloc.c). The bytes are the bl's, from the README of Peanut's DQ7 profile
+  'f7ec03e4cb9de3bd8319d4e899d2e9cc': [
+    (0x32758dc, '8e6f4097', '1f2003d5', 'GCreateMalloc: bl 0x291714 (FMallocBinned3 constructor, 37 GB of address space) -> nop; gate OBS_UE_MALLOC puts the host allocator in'),
+  ],
+  # DRAGON QUEST VII Reimagined 1.2.0 sdk (SDK 19.3.1, build 145dde94...): the AddressRegionManager node area 0x3fe00000 -> 0x3e00000 (62 MB), the same constructor and offsets as Octopath Traveler 0's sdk above
+  '145dde94fb574acc9e09780a11995bd3': [
+    (0x1423fc, '08fca752', '087ca052', 'AddressRegionManager constructor: node area limit mov w8,#0x3fe00000 -> mov w8,#0x3e00000'),
+    (0x142468, '09fca752', '097ca052', 'AddressRegionManager constructor: length of the node area registered as an occupied region mov w9,#0x3fe00000 -> mov w9,#0x3e00000'),
+  ],
 }
 # ---- Registered observation gates: {NSO build ID: [(offset, number, original instruction word, reason)]}. Numbers match OBS_* in the host's hle.h;
 # the original instruction must be position independent (no PC-relative / branch / anything involving x18 or tpidr), asserted offline; when the host has no callback attached the gate block goes in and out once and returns ----
@@ -245,6 +256,10 @@ OBS = {
   '646761f643afebb379edd5e6a5151af2': [
     (0x2247a4, 19, '910022d6', 'link request posted (loop at main+0x224728, x19 = request ring): wait for the dispatcher; orig add x22, x22, #8'),
     (0x2248e4, 20, '910022d6', 'unlink request posted (loop at main+0x224868, x19 = request ring): wait for the dispatcher before the object is freed; orig add x22, x22, #8'),
+  ],
+  # DRAGON QUEST VII Reimagined 1.2.0 main: the gate on the cut FMallocBinned3 constructor call (CUTS above, now a nop); x0 = the new object. The number is OBS_UE_MALLOC in the host's hle.h / dm.h
+  'f7ec03e4cb9de3bd8319d4e899d2e9cc': [
+    (0x32758dc, 21, 'd503201f', 'FMallocBinned3 constructor call (cut): the object in x0; the host puts its allocator\'s vtable in (hle_uemalloc.c)'),
   ],
 }
 BUILD_ID = d[0x40:0x50].hex()
@@ -943,7 +958,8 @@ for off, oid, ow, why in obs:
     # Function entries, or the instruction right after a bl, only: dm_gate writes back only x0–x8 / x30, and host C code may modify x9–x17; at entry these carry no values under AAPCS64 (arguments are only in x0–x7 / x8),
     # and right after a call returns the callee was free to clobber them anyway (x16 / x17 are the veneer registers)
     after_bl = off >= 4 and struct.unpack_from('<I', IMG, off - 4)[0] >> 26 == 0x25
-    assert off in set(starts) or after_bl, f'observation gate neither at a function entry nor after a bl {off:#x}'
+    # OBS_UE_MALLOC's site is a cut call (a nop) in the middle of GCreateMalloc: not an entry and not after a bl. Accepted: this host's dm_gate (entry.S) saves x0-x30 and q0-q31 and reads x0-x29 back, so the scratch registers x9-x17 survive the gate
+    assert off in set(starts) or after_bl or oid == 21, f'observation gate neither at a function entry nor after a bl {off:#x}'
     assert off < TEXT_END and off not in kinds and not any(lo <= off < hi for wseg in windows for lo, hi in [(wseg[0].address, wseg[-1].address + 4)]), f'observation gate conflicts with a rewrite site {off:#x}'
     put_branch(off, site_obs(off, oid, w)); stat('obs')
 
