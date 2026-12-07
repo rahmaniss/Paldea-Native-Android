@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The player's Lossless.dll → the 25 shaders Lossless Scaling frame generation uses (nvn_lsfg.h), as SPIR-V in files/lsfg (GameMenu "Import Lossless.dll").
-// The DLL's RCDATA resources hold its compute shaders as DXBC (Direct3D 11 bytecode); dxbc-spirv (dm/third_party/dxbc-spirv, MIT) converts them with the options
-// its own dxbc_compiler tool uses (the PC test, dm/gfx/tests/t_lsfg_vk.c, checked those). A resource that is SPIR-V already is kept as it is.
+// The DLL's RCDATA resources hold each shader twice: as DXBC (Direct3D 11 bytecode, id N) and as SPIR-V with native FP16 (id N + 49). As Peanut Native / Eden do, the
+// SPIR-V twin is taken (bindings renumbered in (set, binding) order, as the chain's set layouts expect): no conversion, so no converter bugs. Only a DLL without the twin
+// falls back to dxbc-spirv (dm/third_party/dxbc-spirv, MIT), which converts the DXBC with the options its own dxbc_compiler tool uses.
 // Nothing of the DLL leaves the phone, and none of it is part of the app.
 #include <jni.h>
 #include <stdint.h>
@@ -10,6 +11,7 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include <algorithm>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "dxbc/dxbc_api.h"
@@ -24,6 +26,24 @@
 using namespace dxbc_spv;
 
 namespace {
+const uint32_t NATIVE_FP16_OFFSET = 49;   // the SPIR-V twin of shader N is resource N + 49 (Peanut: lsfg_dll.c LSFG_NATIVE_FP16_OFFSET)
+// The bindings in (set, binding) order become 0, 1, 2, ...: each pass's set layout is the list of its descriptors in that order (Peanut lsfg_dll.c renumber)
+void renumber(uint32_t *w, size_t nw) {
+    struct Slot { uint32_t set, binding; size_t lit; }; std::vector<Slot> s; struct SetOf { uint32_t id, set; }; std::vector<SetOf> sets;
+    for (size_t o = 5; o + 1 <= nw;) {
+        uint32_t len = w[o] >> 16, op = w[o] & 0xffff;
+        if (!len || o + len > nw) return;
+        if (op == 54) break;   // OpFunction: no decorations after it
+        if (op == 71 && len >= 4) {
+            if (w[o + 2] == 34) sets.push_back({ w[o + 1], w[o + 3] });          // DescriptorSet
+            else if (w[o + 2] == 33) s.push_back({ 0, w[o + 3], o + 3 });        // Binding
+        }
+        o += len;
+    }
+    for (Slot &x : s) { uint32_t id = w[x.lit - 2]; for (const SetOf &j : sets) if (j.id == id) { x.set = j.set; break; } }
+    std::stable_sort(s.begin(), s.end(), [](const Slot &a, const Slot &b) { return a.set != b.set ? a.set < b.set : a.binding < b.binding; });
+    for (size_t i = 0; i < s.size(); i++) w[s[i].lit] = (uint32_t)i;
+}
 const uint32_t IDS[25] = { 255, 256, 280, 281, 282, 283, 284, 285, 286, 287, 288, 289, 290, 291, 292, 293, 294, 295, 296, 297, 298, 299, 300, 301, 302 };
 
 struct Pe {
@@ -89,16 +109,21 @@ const char *import_dll(const uint8_t *b, size_t n, const std::string &dir, std::
     size_t rbase; if (!p.off(rrva, rbase)) return "the DLL is damaged";
     mkdir(dir.c_str(), 0700);
     for (uint32_t id : IDS) {
-        size_t len = 0; const uint8_t *d = rcdata(p, rbase, id, len); char path[600];
-        if (!d || len < 20) { why = "shader " + std::to_string(id) + " is not in this DLL (Lossless Scaling 3.x is needed)"; return why.c_str(); }
-        std::vector<char> spv;
-        uint32_t m; memcpy(&m, d, 4);
-        if (m == 0x07230203u) spv.assign((const char *)d, (const char *)d + len);
+        size_t len = 0; const uint8_t *d = nullptr; char path[600]; std::vector<char> spv; bool done = false;
+        { size_t tl = 0; const uint8_t *t = rcdata(p, rbase, id + NATIVE_FP16_OFFSET, tl); uint32_t tm = 0;
+          if (t && tl >= 20 && !(tl & 3)) memcpy(&tm, t, 4);
+          if (tm == 0x07230203u) { spv.assign((const char *)t, (const char *)t + tl); renumber((uint32_t *)spv.data(), tl / 4); done = true; } }
+        if (!done) { d = rcdata(p, rbase, id, len); }
+        if (!done && (!d || len < 20)) { why = "shader " + std::to_string(id) + " is not in this DLL (Lossless Scaling 3.x is needed)"; return why.c_str(); }
+        uint32_t m = 0; if (!done) memcpy(&m, d, 4);
+        if (done) { }
+        else if (m == 0x07230203u) spv.assign((const char *)d, (const char *)d + len);
         else if (memcmp(d, "DXBC", 4) || !convert(d, len, spv)) { why = "shader " + std::to_string(id) + " could not be converted"; return why.c_str(); }
         snprintf(path, sizeof path, "%s/%u.spv.tmp", dir.c_str(), id); FILE *f = fopen(path, "wb");
         if (!f || fwrite(spv.data(), 1, spv.size(), f) != spv.size() || fclose(f)) { if (f) fclose(f); why = "could not write " + std::string(path); return why.c_str(); } }
     for (uint32_t id : IDS) { char a[600], c[600]; snprintf(a, sizeof a, "%s/%u.spv.tmp", dir.c_str(), id); snprintf(c, sizeof c, "%s/%u.spv", dir.c_str(), id);
         if (rename(a, c)) { why = "could not write " + std::string(c); return why.c_str(); } }
+    { std::string m = dir + "/source"; FILE *f = fopen(m.c_str(), "wb"); if (f) { fputs("v2 native-fp16 spir-v\n", f); fclose(f); } }   // (GameSettings.hasLsfg: an older folder of converted DXBC is imported again)
     return NULL;
 }
 }

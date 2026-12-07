@@ -7969,6 +7969,8 @@ static void fg_mem_put(VkDevice dev, fg_mem m) { (void)dev; vk_free(m); }
 // DM_LSFG_DIR: the folder of the shaders converted from the player's Lossless.dll (<id>.spv; the app's import puts them there), DM_LSFG_FLOW: the motion search's
 // size in percent of the frame (25..100; default 50 for frames 1000 lines or taller, else 75)
 #include "nvn_lsfg.h"
+#include "nvn_lsfg_pacer.h"   // Peanut Native's pacer: Lossless Scaling pictures with no minimum game frame rate
+static lsfg_pacer g_lspace;
 #include "nvn_fgcut.h"
 __attribute__((weak)) volatile int dm_framegen_mode = -1;   // 0 off, 1 on, 2 on with the motion drawn over the picture (DM_FRAMEGEN=debug), 3 Lossless Scaling's (DM_FRAMEGEN=lsfg);
                                                             // -1: not read yet; the in-game menu sets it
@@ -8045,6 +8047,13 @@ static int lsfg_mult(void) {
     if (m > FGE.mult_cap) m = FGE.mult_cap;
     return m < 2 ? 2 : m;
 }
+// Always on (DM_LSFG_ALWAYS, default 1; 0 gives the old behaviour back): frame generation runs whenever the player has switched it on. No Scarlet / Violet hold, no minimum
+// game frame rate (DM_FRAMEGEN_MIN_FPS), no waiting for the game's rate to be measured, and no step down or cut-off for the GPU's time, the game's cost or heat: the
+// pictures a frame stay what the menu (DM_LSFG_MULT) or the display's refresh says. What it cannot do (no shaders, no driver support) still falls back, said in the log
+static int fg_always(void) {
+    static int v = -1; if (v < 0) { const char *e = getenv("DM_LSFG_ALWAYS"); v = !(e && !strcmp(e, "0")); }
+    return v;
+}
 static void fg_off(const char *why) {
     FGE.off = 1; FGE.have_prev = 0; snprintf(FGE.note, sizeof FGE.note, "off");
     FGE.n_gen = FGE.n_plain = FGE.gpu_sum = FGE.gpu_n = FGE.gpu_max = FGE.cpu_sum = FGE.lag_sum = FGE.lag_n = 0; FGE.last_log = 0;
@@ -8065,6 +8074,7 @@ double nvn_vk_fg_gpu_ms(void) { return framegen_mode() && !FGE.off && FGE.last_g
 // One step lighter: Lossless Scaling's pictures a frame one fewer (4x, 3x, 2x), then its motion search a quarter smaller (75 %, 50 %, 25 % of the frame), then off
 // (tried again when the menu switches it on). The window after a step is left to settle; a step down soon after a step up doubles the wait before the next one up
 static void fg_step_down(const char *why, const char *note) {
+    if (fg_always()) { static int said; if (said++ < 3) VLOG("frame generation stays as it is (%s): always on, no step down (DM_LSFG_ALWAYS=0 lets it step down)", why); memset(&FGE.plan, 0, sizeof FGE.plan); FGE.aw_skip = 1; FGE.ok_win = 0; return; }
     int m = framegen_mode(), cur = m == 3 ? lsfg_mult() : 2;
     if (m == 3 && cur > 2) { FGE.mult_cap = cur - 1; VLOG("[RED] frame generation lighter (%s): %dx from now on", why, cur - 1); }
     else if (m == 3 && FGE.flow_cut < 2) { FGE.flow_cut++; VLOG("[RED] frame generation lighter (%s): the motion search a quarter smaller (%d %% less)", why, 25 * FGE.flow_cut); }
@@ -8404,8 +8414,8 @@ static void present_window_locked(vtex *x, const int crop[4]) {
         if (fgc_read(&FGE.cut, (int)sl, &cr, &mean)) { FGE.still_n = mean < still ? FGE.still_n + 1 : 0; if (cr.flag) FGE.n_cut++; } }
     int fgm = framegen_mode();
 #if DM_GAME_PROGRAM_ID == 0x0100A3D008C5C000ull || DM_GAME_PROGRAM_ID == 0x01008F6008C5E000ull
-    // Scarlet / Violet: off until the game holds a steady 30 (pictures between uneven frames look worse than none); DM_FG_PALDEA=1 tries it anyway
-    { static int ok = -1; if (ok < 0) { const char *e = getenv("DM_FG_PALDEA"); ok = e && !strcmp(e, "1"); if (fgm && !ok) VLOG("frame generation: off for Scarlet / Violet until the game holds a steady 30 (DM_FG_PALDEA=1 tries it)"); }
+    // Scarlet / Violet: on like every game (it was off until the game held a steady 30; DM_FG_PALDEA=0 brings that hold back, DM_LSFG_ALWAYS=0 too)
+    { static int ok = -1; if (ok < 0) { const char *e = getenv("DM_FG_PALDEA"); ok = fg_always() ? !(e && !strcmp(e, "0")) : (e && !strcmp(e, "1")); if (fgm && !ok) VLOG("frame generation: off for Scarlet / Violet until the game holds a steady 30 (DM_FG_PALDEA=1 tries it)"); }
       if (!ok) fgm = 0; }
 #endif
     if (fgm != FGE.mode_seen) {   // switched in the menu (off and on again, or the other kind): a GPU-time cut-off gets a fresh try, measured and cut off again the same way
@@ -8413,8 +8423,8 @@ static void present_window_locked(vtex *x, const int crop[4]) {
             VLOG("frame generation switched on again in the menu: tried again from its full setting, made lighter again step by step if it costs too much"); }
         if (fgm && FGE.up) FGE.mult_cap = 4;
         FGE.flow_cut = 0; FGE.ok_win = 0; FGE.since_up = 99; FGE.up_wait = 20; FGE.base_fps = 0; FGE.aw_t = 0; FGE.aw_skip = 0; memset(&FGE.plan, 0, sizeof FGE.plan);
-        FGE.mode_seen = fgm; FGE.held = 1; FGE.rate_n = 0; FGE.rate_ivl = 0; FGE.rate_last = 0; }
-    if (fgm) {   // Frame generation runs while the game holds its own frame rate: DM_FRAMEGEN_MIN_FPS (default the target less 2: 28 at 30, 58 at 60) or more, paused
+        FGE.mode_seen = fgm; FGE.held = fg_always() ? 0 : 1; FGE.rate_n = 0; FGE.rate_ivl = 0; FGE.rate_last = 0; }
+    if (fgm && !fg_always()) {   // Frame generation runs while the game holds its own frame rate: DM_FRAMEGEN_MIN_FPS (default the target less 2: 28 at 30, 58 at 60) or more, paused
         //   under it, back from 2 over it. Under its target the in-between pictures cost the game frames it could not spare (#189, Adreno 613: the game at 14-22 fps,
         //   4x of it moved worse). Time rule: paused after 2 s under, back after 5 s over (no flicking on and off at the edge); when its own cost took the game under,
         //   the render scale gives way first (fg_gov_absorb: no pause for 15 s while the guard steps). Decided after 16 frames; until then held
@@ -8440,7 +8450,7 @@ static void present_window_locked(vtex *x, const int crop[4]) {
     // the work size: Lossless Scaling HUD-free only (its pictures go back to the frame's size in its HUD pass; without one, the HUD would be drawn at the smaller size)
     int hf_can = g_hp_scene_ok && g_hp_simg && cx == 0 && cy == 0 && g_hp_sw == (uint32_t)cw && g_hp_sh == (uint32_t)ch && g_hp_sfmt == x->fmt;
     float wsc = fgm == 3 && hf_can && FGE.ls.hbase ? fg_work_scale(t_arr) : FGE.ls.w && FGE.ls.w < FGE.ls.ow && fgm == 3 ? FGE.ws : 1.0f;
-    int fg = fgm && !FGE.off && !FGE.held && FGE.base_fps > 0 && fg_ready(x, cx, cy, cw, ch, wsc), gen = 0;   // (the first 3 s: the game's own rate measured, fg_adapt)
+    int fg = fgm && !FGE.off && !FGE.held && (fg_always() || FGE.base_fps > 0) && fg_ready(x, cx, cy, cw, ch, wsc), gen = 0;   // (the first 3 s: the game's own rate measured, fg_adapt)
     fgm = framegen_mode() && fgm ? framegen_mode() : fgm;   // (fg_ready may have fallen back from Lossless Scaling to ours)
     if (!fg) { FGE.have_prev = 0; FGE.ls.n = 0; }   // (the copy of the frame before goes stale the moment a frame is not copied; Lossless Scaling's history starts again)
     // HUD-free: the frames it works from are the scene copies, the HUD put back from the frame as shown (nvn_fgen.h hud, nvn_lsfg.h ls_hud). A switch between the two
@@ -8449,7 +8459,12 @@ static void present_window_locked(vtex *x, const int crop[4]) {
     if (hf) FGE.hf_ever = 1;
     if (fg && hf != FGE.hf_last) { FGE.have_prev = 0; FGE.ls.n = 0; }
     FGE.hf_last = hf;
-    if (fg) { FGE.g.debug = fgm == 2; gen = fg_plan_frame(&FGE.plan, t_arr, period) && FGE.have_prev && (fgm != 3 || FGE.ls.n >= 2); }   // (lsfg: three frames of history first)
+    if (fg) { FGE.g.debug = fgm == 2;
+        if (fgm == 3 && fg_always()) {   // Lossless Scaling, always on: Peanut's pacer (a hitch or a drained-queue burst is skipped, then settled for 1 s; a slow game is not)
+            lsfg_plan lp = lsfg_pacer_plan(&g_lspace, LS_MAXGEN, lsfg_mult(), 0, (double)t_arr / 1e9);
+            gen = lp.generations > 0 && FGE.have_prev && FGE.ls.n >= 2; }
+        else { if (fgm == 3) memset(&g_lspace, 0, sizeof g_lspace); gen = fg_plan_frame(&FGE.plan, t_arr, period) && FGE.have_prev && (fgm != 3 || FGE.ls.n >= 2); } }
+    else memset(&g_lspace, 0, sizeof g_lspace);   // (lsfg: three frames of history first)
     // left out: a still pair (two read-backs in a row, nvn_fgcut.h) and a frame without the scene once HUD-free has worked (a full-screen menu, a loading screen:
     //   DM_FG_MENU_SKIP=0 keeps them)
     if (gen && FGE.still_n >= 2) { gen = 0; FGE.n_still++; }
