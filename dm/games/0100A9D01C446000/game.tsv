@@ -51,6 +51,9 @@ mem_stack	0x10000000
 app_pool	0xCD500000
 # the NPDM declares 80 MB of system resource
 sys_resource	0x5000000
+# Paldea host: no engine-region gate (OBS_UE_REGION) yet, so the region is capped here instead, as Peanut did until 2026-10-31: 2 GB (Unreal's nninitStartup reserves 62 GB by default,
+# which the host's alias region cannot give). main.c passes game_args to the game when the command line has no "--"
+game_args	-SwitchVirtualAddressSpaceSize=2048
 
 # ---- Input ----
 # A 3D game with a free camera on the right stick: the 3D pad layout. It reads the controller only, so it stays docked (1920x1080)
