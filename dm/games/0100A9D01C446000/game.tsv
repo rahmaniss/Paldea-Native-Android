@@ -77,8 +77,8 @@ nvn_tex_slots	41
 nvn_samp_base	0x568
 nvn_img_base	0x120
 nvn_img_slots	8
-+nvn_septex_base	0x168
-+nvn_septex_slots	128
+nvn_septex_base	0x168
+nvn_septex_slots	128
 nvn_ssbo_bases	vs=0x110 ps=0x510 cs=0x310
 
 port	arceus
