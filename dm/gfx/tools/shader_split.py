@@ -775,7 +775,7 @@ def main_build_id(path):
     try:
         with open(path, 'rb') as f: h = f.read(0x50)
     except OSError as e: red(f'cannot read main {path}: {e}')
-    if h[:4] != b'NSO0': red(f'{path} is not an NSO: this split checks the game build from the header of the extracted ExeFS main')
+    if h[:4] != b'NSO0': return None   # the rewritten main of a finished setup (--shaders-only update: patched/main.patched.bin has no NSO header): no build ID to read
     return h[0x40:0x50].hex()
 
 def strict_ue_split(archives, romfs, mainnso, pkg, mapout, factsout, pairsout):
@@ -786,17 +786,19 @@ def strict_ue_split(archives, romfs, mainnso, pkg, mapout, factsout, pairsout):
         if not os.path.isfile(str(GAME.table(t))): red(f'{name}: the profile has no {t}, which this split compares its output with')
     if not os.path.isdir(romfs): red(f'the RomFS directory {romfs} does not exist')
     # identity: the build of main must be one the profile's shader tables were made from (shader_versions), and the dump's title the profile's
-    versions = GAME.words('shader_versions', '')
-    known = {b['main']: b['display'] for v, b in GAME.builds().items() if 'main' in b and (not versions or v in versions)}
-    if not known: red(f'{name}: the profile has no build row for its shader_versions ({" ".join(versions) or "none"})')
     bid = main_build_id(mainnso)
-    if bid not in known: red(f'{name}: main\'s build {bid} is not a build the profile\'s shader tables were made from ({", ".join(f"{d} = {m}" for m, d in sorted(known.items()))}); this split takes no other build')
+    if bid is not None:   # a --shaders-only update has only the rewritten main (no NSO header): then the tables compared at the end are the check
+        versions = GAME.words('shader_versions', '')
+        known = {b['main']: b['display'] for v, b in GAME.builds().items() if 'main' in b and (not versions or v in versions)}
+        if not known: red(f'{name}: the profile has no build row for its shader_versions ({" ".join(versions) or "none"})')
+    if bid is not None and bid not in known: red(f'{name}: main\'s build {bid} is not a build the profile\'s shader tables were made from ({", ".join(f"{d} = {m}" for m, d in sorted(known.items()))}); this split takes no other build')
     nacp = os.path.join(os.path.dirname(os.path.abspath(romfs)), 'control.nacp')
     if os.path.isfile(nacp):
         with open(nacp, 'rb') as f: raw = f.read(0x3040)
         tid = struct.unpack_from('<Q', raw, 0x3038)[0] if len(raw) >= 0x3040 else None
         if tid is not None and tid != GAME.title_id: red(f'control.nacp holds title {tid:016X}, the profile is {GAME.title_id:016X} ({name})')
-    print(f'targeted split: {name}, main build {bid} (version {known[bid]})', flush=True)
+    if bid is None: print(f'targeted split: {name}, main is not an NSO (shaders-only update): build check skipped, the output is compared with the profile\'s tables instead', flush=True)
+    else: print(f'targeted split: {name}, main build {bid} (version {known[bid]})', flush=True)
     # where: the pak beside the profile's romfs_marker; only that folder's paks are opened, no other RomFS file is read
     marker = GAME.get('romfs_marker', '')
     if not marker: red(f'{name}: the profile has no romfs_marker, which says where its Unreal paks are')

@@ -186,7 +186,7 @@ public final class SetupActivity extends Activity {
     // The setup screen, in the launcher's look: what a player sees first after installing. Three numbered steps (game files, keys, set up), then Play once the game is
     //   set up; the rest (which game, save data, the home screen shortcut, the graphics driver) under them, the driver folded away until asked for
     private float dp;
-    private LinearLayout more, saveBox; private Button clear, anyway; private volatile boolean offerAnyway;
+    private LinearLayout more, saveBox; private Button clear, anyway, extractBtn; private volatile boolean offerAnyway;
     private void setupScreen(boolean official) {
         dp = getResources().getDisplayMetrics().density;
         if (getActionBar() != null) getActionBar().hide();
@@ -237,6 +237,8 @@ public final class SetupActivity extends Activity {
         ((LinearLayout.LayoutParams) play.getLayoutParams()).topMargin = px(16);
         // the rest
         more = new LinearLayout(this); more.setOrientation(LinearLayout.VERTICAL); root.addView(more, new LinearLayout.LayoutParams(-1, -2));
+        extractBtn = pill(more, T.t(this, "Extract assets"), 0xFF2A2E37, 0xFFF2F3F5, v -> extractAssets());   // the scripts and Python runtime unpacked again from this APK, whatever its version code
+        ((LinearLayout.LayoutParams) extractBtn.getLayoutParams()).topMargin = px(12);
         if (many && !first) {   // the game switcher: each game has its own setup, saves, settings and mods (setup itself goes by what the files are)
             LinearLayout cg = card(more, null, T.t(this, "Game"), acc);
             android.widget.RadioGroup gs = new android.widget.RadioGroup(this); gs.setOrientation(LinearLayout.VERTICAL);
@@ -470,7 +472,7 @@ public final class SetupActivity extends Activity {
             gameText.setText(games.isEmpty() ? T.t(this, "none chosen") : String.join("\n", n)); }
         boolean keys = new File(keysDir(), "prod.keys").exists();
         keysText.setText(keys ? "✓ prod.keys" + (new File(keysDir(), "title.keys").exists() ? " + title.keys" : "") + " " + T.t(this, "(kept in the app's private storage)") : T.t(this, "none chosen"));
-        on(setup, !running && keys && !games.isEmpty()); on(play, !running && ready()); on(clear, !running && !games.isEmpty());
+        on(setup, !running && keys && !games.isEmpty()); on(play, !running && ready()); on(clear, !running && !games.isEmpty()); on(extractBtn, !running);
         play.setVisibility(ready() ? android.view.View.VISIBLE : android.view.View.GONE);
         on(saveExport, !running && setUp()); on(saveImport, !running && setUp());
         { File r = GameSettings.root(this); int n = Profiles.list(r).size();
@@ -1104,12 +1106,27 @@ public final class SetupActivity extends Activity {
         for (String[] l : links) { File f = new File(d, l[0]); f.delete(); if (!new File(lib, l[1]).exists() && (l[0].equals("dmsh_gate") || l[0].equals("dmoodle"))) continue; try { android.system.Os.symlink(lib + "/" + l[1], f.getPath()); } catch (Exception e) { throw new IOException("link " + l[0] + ": " + e); } }
         return d;
     }
-    private File unpackPython() throws IOException { return unpack("python.zip", new File(getFilesDir(), "python")); }
-    private File unpackScripts() throws IOException { return unpack("dm.zip", new File(getFilesDir(), "dm")); }
+    // the Extract assets button: python.zip and dm.zip unpacked again from this APK now (the stamp is not looked at), so the same version code on a rebuild or a downgrade still gets its own scripts.
+    //   running is held while it works: no setup starts over files that are being written
+    private void extractAssets() {
+        if (running) { status.setText(T.t(this, "Wait for the current setup to finish.")); return; }
+        running = true; status.setText(T.t(this, "Extracting assets...")); refresh();
+        new Thread(() -> {
+            String err = null;
+            try { unpack("python.zip", new File(getFilesDir(), "python"), true); unpack("dm.zip", new File(getFilesDir(), "dm"), true); }
+            catch (Exception e) { err = String.valueOf(e); }
+            final String fail = err;
+            runOnUiThread(() -> { running = false; status.setText(fail == null ? T.t(this, "Assets extracted.") : T.t(this, "Could not extract assets: %s", fail)); refresh(); });
+        }).start();
+    }
+    private File unpackPython() throws IOException { return unpack("python.zip", new File(getFilesDir(), "python"), true); }   // always, like the scripts: every run of setup_game.py starts from this APK's own files
+    private File unpackScripts() throws IOException { return unpack("dm.zip", new File(getFilesDir(), "dm"), true); }   // always: the setup scripts and profiles follow the installed APK, whatever its versionCode (a rebuild or a downgrade keeps the same one)
     // an asset zip unpacked once per app version (a stamp file records the version)
-    private File unpack(String asset, File to) throws IOException {
+    private File unpack(String asset, File to) throws IOException { return unpack(asset, to, false); }
+    // always: unpacked on every call, the version stamp is not looked at (it is still written)
+    private File unpack(String asset, File to, boolean always) throws IOException {
         long ver; try { ver = getPackageManager().getPackageInfo(getPackageName(), 0).getLongVersionCode(); } catch (Exception e) { ver = 0; }
-        File stamp = new File(to, ".unpacked"); try (BufferedReader r = new BufferedReader(new FileReader(stamp))) { if (Long.parseLong(r.readLine().trim()) == ver) return to; } catch (Exception e) { }
+        File stamp = new File(to, ".unpacked"); if (!always) try (BufferedReader r = new BufferedReader(new FileReader(stamp))) { if (Long.parseLong(r.readLine().trim()) == ver) return to; } catch (Exception e) { }
         to.mkdirs();
         try (ZipInputStream z = new ZipInputStream(new BufferedInputStream(getAssets().open(asset)))) { ZipEntry e;
             while ((e = z.getNextEntry()) != null) { File f = new File(to, e.getName()); if (!f.getCanonicalPath().startsWith(to.getCanonicalPath())) continue;
