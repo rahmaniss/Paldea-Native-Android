@@ -8037,6 +8037,21 @@ static uint64_t fg_period(uint64_t t_arr) {
     if (r) { uint64_t n = (p + r / 2) / r; p = (n ? n : 1) * r; }
     return p;
 }
+// Target output rate (Peanut Native: DM_LSFG_TARGET): 0 a fixed multiplier (DM_LSFG_MULT); else the frame rate to hold: as many pictures a game frame as reach it (0..3, the
+// pacer probes one more at a time and rolls a step back when it slows the game), never more than the display's refreshes leave room for. The in-game menu sets it
+__attribute__((weak)) volatile int dm_lsfg_target = -1;   // 0 fixed multiplier, else fps; -1 not read yet
+static int lsfg_target(void) {
+    int t = dm_lsfg_target;
+    if (t < 0) { const char *e = getenv("DM_LSFG_TARGET"); t = e ? atoi(e) : 0; if (t < 0) t = 0; if (t > 0 && t < 30) t = 30; if (t > 500) t = 500; dm_lsfg_target = t; }
+    return t;
+}
+// The motion search's size, % of the frame (Peanut Native: DM_LSFG_FLOW 25 / 50 / 75 / 100, 0 = 100); the in-game menu sets it
+__attribute__((weak)) volatile int dm_lsfg_flow = -1;   // -1 not read yet
+static int lsfg_flow_pct(void) {
+    int f = dm_lsfg_flow;
+    if (f < 0) { const char *e = getenv("DM_LSFG_FLOW"); f = e && *e ? atoi(e) : 50; if (f < 0) f = 50; dm_lsfg_flow = f; }
+    return f <= 0 ? 100 : f < 25 ? 25 : f > 100 ? 100 : f;   // (the default 50: light: half the frame's size)
+}
 static int lsfg_mult(void) {
     int m = dm_lsfg_mult;
     if (m < 0) { const char *e = getenv("DM_LSFG_MULT"); m = e ? atoi(e) : 0; if (m < 2 || m > 4) m = 0; dm_lsfg_mult = m; }
@@ -8165,7 +8180,7 @@ static int fg_ready(vtex *x, int32_t cx, int32_t cy, int32_t cw, int32_t ch, flo
         if (!FGE.ls_tried) { FGE.ls_tried = 1; const char *d = getenv("DM_LSFG_DIR");
             if (g_api < VK_API_VERSION_1_3) return fg_ls_fallback("it needs a Vulkan 1.3 driver");
             if (!d || !*d || !ls_load(ls, d)) return fg_ls_fallback(d && *d ? ls->why : "the Lossless Scaling shaders are not imported"); }
-        { const char *e = getenv("DM_LSFG_FLOW"); int pc = e && atoi(e) > 0 ? atoi(e) : 50;   // (light: half the frame's size, any height)
+        { int pc = lsfg_flow_pct();   // (menu / DM_LSFG_FLOW: light 50 by default, any height)
           pc -= 25 * FGE.flow_cut; flow = (pc < 25 ? 25 : pc > 100 ? 100 : pc) / 100.0f; }   // (S25+, 1080p: 100% took 6 ms a picture, 50% 2.9-4.4 ms)
         { VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(g_pd, x->fmt, &fp); const VkFormatFeatureFlags bl = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
           if ((fp.optimalTilingFeatures & bl) != bl) ws = 1.0f; }   // (the frame is scaled down with a blit)
@@ -8459,10 +8474,17 @@ static void present_window_locked(vtex *x, const int crop[4]) {
     if (hf) FGE.hf_ever = 1;
     if (fg && hf != FGE.hf_last) { FGE.have_prev = 0; FGE.ls.n = 0; }
     FGE.hf_last = hf;
+    int ng_plan = 0;
     if (fg) { FGE.g.debug = fgm == 2;
         if (fgm == 3 && fg_always()) {   // Lossless Scaling, always on: Peanut's pacer (a hitch or a drained-queue burst is skipped, then settled for 1 s; a slow game is not)
-            lsfg_plan lp = lsfg_pacer_plan(&g_lspace, LS_MAXGEN, lsfg_mult(), 0, (double)t_arr / 1e9);
-            gen = lp.generations > 0 && FGE.have_prev && FGE.ls.n >= 2; }
+            int tg = lsfg_target();   // 0: lsfg_mult() - 1 pictures every frame; else as many as hold that output rate, 0..3 a frame
+            lsfg_plan lp = lsfg_pacer_plan(&g_lspace, LS_MAXGEN, lsfg_mult(), tg, (double)t_arr / 1e9);
+            ng_plan = (int)lp.generations; if (ng_plan > LS_MAXGEN) ng_plan = LS_MAXGEN;
+            if (tg > 0 && ng_plan && g_refresh_ns && period) {   // (Peanut vka_fg_pace_step: the pictures that fit the display: refreshes in a game frame, one of them the real frame's)
+                double n = (double)(period > (uint64_t)(g_lspace.smoothed_interval * 1e9) ? period : (uint64_t)(g_lspace.smoothed_interval * 1e9)) / (double)g_refresh_ns;
+                int fit = n < 1.9 ? 0 : (int)(n + 0.1) - 1;
+                if (ng_plan > fit) { ng_plan = fit; g_lspace.issued = (size_t)fit; } }
+            gen = ng_plan > 0 && FGE.have_prev && FGE.ls.n >= 2; }
         else { if (fgm == 3) memset(&g_lspace, 0, sizeof g_lspace); gen = fg_plan_frame(&FGE.plan, t_arr, period) && FGE.have_prev && (fgm != 3 || FGE.ls.n >= 2); } }
     else memset(&g_lspace, 0, sizeof g_lspace);   // (lsfg: three frames of history first)
     // left out: a still pair (two read-backs in a row, nvn_fgcut.h) and a frame without the scene once HUD-free has worked (a full-screen menu, a loading screen:
@@ -8475,7 +8497,7 @@ static void present_window_locked(vtex *x, const int crop[4]) {
     if (r && r != VK_SUBOPTIMAL_KHR) return;
     imgs[0] = ii;
     if (gen) {   // an image more for each picture after the first and for the real frame; none free within 4 ms: fewer pictures (evenly spaced still), or the frame alone
-        int want = fgm == 3 ? lsfg_mult() - 1 : 1;
+        int want = fgm == 3 ? (fg_always() ? ng_plan : lsfg_mult() - 1) : 1;
         for (int k = 0; k < want; k++) { VkResult r2 = vkAcquireNextImageKHR(g_dev, W.sc, 4000000ull, FGE.acqx[sl][k], VK_NULL_HANDLE, &imgs[1 + k]);
             if (r2 != VK_SUCCESS && r2 != VK_SUBOPTIMAL_KHR) break;
             npic++; }

@@ -300,6 +300,16 @@ public final class GameMenu {
                 { "2", "2x", t(a, "2x: one picture between each two of the game's frames (30 fps moves like 60)") },
                 { "3", "3x", t(a, "3x: two pictures between each two frames (like 90 fps; even on a 90 Hz screen only)") },
                 { "4", "4x", t(a, "4x: three pictures between each two frames (like 120 fps; needs a 120 Hz screen and a fast GPU)") } });
+            choice(a, "DM_LSFG_TARGET", t(a, "Lossless Scaling target rate"), new String[][] {
+                { "", t(a, "Fixed"), t(a, "Fixed: the pictures above for every game frame") },
+                { "60", "60", t(a, "60 fps: as many pictures as reach 60 frames a second (the screen's refreshes allow)") },
+                { "90", "90", t(a, "90 fps: as many pictures as reach 90 frames a second (needs a 90 Hz or faster screen)") },
+                { "120", "120", t(a, "120 fps: as many pictures as reach 120 frames a second (needs a 120 Hz screen and a fast GPU)") } });
+            choice(a, "DM_LSFG_FLOW", t(a, "Lossless Scaling motion search size"), new String[][] {
+                { "25", "25%", t(a, "25%: the lightest, the roughest motion") },
+                { "", "50%", t(a, "50%: light (the default)") },
+                { "75", "75%", t(a, "75%: better motion, more GPU time") },
+                { "100", "100%", t(a, "100%: the frame's own size, the most GPU time") } });
         if (!GameSettings.hasLsfg(a)) {   // (the player's own copy: Lossless Scaling is a paid app, nothing of it comes with this one)
             note(a, t(a, "Own Lossless Scaling? Import its Lossless.dll (in the program's folder) to use its frame generation here."));
             LinearLayout lr = new LinearLayout(a); body.addView(lr);

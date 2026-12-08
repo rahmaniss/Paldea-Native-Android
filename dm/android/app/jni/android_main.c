@@ -343,6 +343,8 @@ JNIEXPORT jboolean JNICALL Java_com_nxnative_GameMenu_nativeSetting(JNIEnv *env,
     else if (!strcmp(k, "DM_FRAMEGEN")) { extern volatile int dm_framegen_mode; dm_framegen_mode = v && (!strcmp(v, "on") || !strcmp(v, "1")) ? 1 : v && !strcmp(v, "debug") ? 2 : v && !strcmp(v, "lsfg") ? 3 : 0; window_rate(atomic_load(&g_window));   // nvn_vk.c present_window_locked
         window_rate(atomic_load(&g_window)); }   // (Android is told the doubled rate, or the game's own again)
     else if (!strcmp(k, "DM_LSFG_MULT")) { extern volatile int dm_lsfg_mult; int m = v ? atoi(v) : 0; dm_lsfg_mult = m >= 2 && m <= 4 ? m : 0; }   // nvn_vk.c lsfg_mult: 0 auto
+    else if (!strcmp(k, "DM_LSFG_TARGET")) { extern volatile int dm_lsfg_target; int t = v ? atoi(v) : 0; dm_lsfg_target = t < 0 ? 0 : t > 0 && t < 30 ? 30 : t > 500 ? 500 : t; }   // nvn_vk.c lsfg_target: 0 fixed multiplier, else the fps to hold
+    else if (!strcmp(k, "DM_LSFG_FLOW")) { extern volatile int dm_lsfg_flow; int f = v && *v ? atoi(v) : 50; dm_lsfg_flow = f < 0 ? 50 : f; }   // nvn_vk.c lsfg_flow_pct: 25..100 %, 0 = 100
     else if (!strcmp(k, "DM_SCALER_SHARPNESS")) { extern volatile float dm_scaler_sharpness; dm_scaler_sharpness = !v || !strcmp(v, "sharp") ? 0.7f : !strcmp(v, "smooth") ? -1.0f : (float)atof(v); }   // nvn_vk.c scale_draw
     else if (!strcmp(k, "DM_PAD_LAYOUT") || !strcmp(k, "DM_PAD_MAPPING")) {
         pthread_mutex_lock(&g_padset_mu);

@@ -123,7 +123,6 @@ const char *import_dll(const uint8_t *b, size_t n, const std::string &dir, std::
         if (!f || fwrite(spv.data(), 1, spv.size(), f) != spv.size() || fclose(f)) { if (f) fclose(f); why = "could not write " + std::string(path); return why.c_str(); } }
     for (uint32_t id : IDS) { char a[600], c[600]; snprintf(a, sizeof a, "%s/%u.spv.tmp", dir.c_str(), id); snprintf(c, sizeof c, "%s/%u.spv", dir.c_str(), id);
         if (rename(a, c)) { why = "could not write " + std::string(c); return why.c_str(); } }
-    { std::string m = dir + "/source"; FILE *f = fopen(m.c_str(), "wb"); if (f) { fputs("v2 native-fp16 spir-v\n", f); fclose(f); } }   // (GameSettings.hasLsfg: an older folder of converted DXBC is imported again)
     return NULL;
 }
 }

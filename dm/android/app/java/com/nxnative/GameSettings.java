@@ -175,7 +175,7 @@ final class GameSettings {
         java.io.File d = new java.io.File(root(c), "lsfg");
         for (int id : new int[] { 255, 256, 280, 281, 282, 283, 284, 285, 286, 287, 288, 289, 290, 291, 292, 293, 294, 295, 296, 297, 298, 299, 300, 301, 302 })
             if (!new java.io.File(d, id + ".spv").isFile()) return false;
-        return new java.io.File(d, "source").isFile();   // (the v2 import: the DLL's own SPIR-V; shaders converted from DXBC by an older import are imported again)
+        return true;
     }
     static boolean hasTexturePack(Context c) {
         File[] ms = new File(dir(c), "mods").listFiles(); if (ms == null) return false;
