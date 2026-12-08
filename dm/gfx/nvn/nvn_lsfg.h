@@ -288,7 +288,8 @@ static int ls_hud_base(lsfg *g) {
 static int ls_base(lsfg *g) {
     VkDevice dev = g->dev;
     for (int ix = 0; ix < LS_NSH; ix++) if (!g->spv[ix]) { g->why = "the Lossless Scaling shaders are not imported"; return 0; }
-    { const char *lack = ls_group_lacks(g, g->pd); if (lack) return ls_fail(g, lack); }
+    // Peanut Native makes the pipelines without checking the work group against the driver's limit, and runs on the same Mali PanVK (which reports 512 but runs the 32x32 groups): so no refusal here, only a line in the log
+    { const char *lack = ls_group_lacks(g, g->pd); if (lack) VLOG("Lossless Scaling: %s (as Peanut Native does, tried anyway)", lack); }
     for (int s = 0; s < 3; s++) { VkSamplerAddressMode am = s == LS_S_EDGE ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
         VkSamplerCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR, .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
             .addressModeU = am, .addressModeV = am, .addressModeW = am, .maxLod = VK_LOD_CLAMP_NONE, .borderColor = s == LS_S_WHITE ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK };
