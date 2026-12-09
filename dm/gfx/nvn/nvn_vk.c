@@ -3885,6 +3885,18 @@ static vshader *shader_load(const uint8_t key[8], int st, const char *live) {
             if (st == 0) { free(glcode); glcode = NULL; snprintf(p, sizeof p, "%s/%s.gl.spv", live, hex); glcode = file_read(p, &ngl); }
         }
     }
+    {   // DM_SPV_OVERRIDE=<dir>: a <key>.spv there replaces that shader's SPIR-V (and a <key>.vkr its reflection), whichever way it was found above (pack or files). Unset: nothing changes
+        const char *ov = getenv("DM_SPV_OVERRIDE");
+        if (ov && *ov) {
+            size_t on = 0, orn = 0; snprintf(p, sizeof p, "%s/%s.spv", ov, hex); uint32_t *oc = file_read(p, &on);
+            if (oc && on >= 20 && !(on & 3) && oc[0] == 0x07230203u) {
+                free(code); code = oc; ns = on;
+                snprintf(p, sizeof p, "%s/%s.vkr", ov, hex); char *om = file_read(p, &orn);
+                if (om) { free(meta); meta = om; nr = orn; }
+                VLOG("shader %s: SPIR-V from DM_SPV_OVERRIDE (%zu bytes%s)", hex, ns, om ? ", reflection too" : ", reflection as packed");
+            } else if (oc) { VLOG("[RED] shader %s: DM_SPV_OVERRIDE file is not SPIR-V (%zu bytes), ignored", hex, on); free(oc); }
+        }
+    }
     if (!code || !meta) { if (!g_sh_quiet) VLOG("[RED] shader %s: %s missing", hex, !code ? "SPIR-V" : "reflection (.vkr)"); free(code); free(meta); free(glcode); return NULL; }
     meta = realloc(meta, nr + 1); meta[nr] = 0;
     vshader *s = calloc(1, sizeof *s); strcpy(s->key, hex); s->stage = st; s->shift = stage_shift(st);
