@@ -3645,7 +3645,7 @@ static VkImageView tex_view_for_(int tid, const spv_res *r, int storage, const c
         }
     }
     VkImageAspectFlags asp = x->aspect;
-    if (asp & VK_IMAGE_ASPECT_DEPTH_BIT) asp = rg.has_v && rg.v.set_dsmode && rg.v.dsmode == NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL && fmt_has_stencil(x->fmt) ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+    if (asp & VK_IMAGE_ASPECT_DEPTH_BIT) asp = (rg.t.stencil || (rg.has_v && rg.v.set_dsmode && rg.v.dsmode == NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL)) && fmt_has_stencil(x->fmt) ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;   // rg.t.stencil: the texture was built with SetDepthStencilMode(STENCIL) (hle_nvn.c)
     if (storage) { if (!(x->usage & VK_IMAGE_USAGE_STORAGE_BIT)) { RED_ONCE(16, "texture ID %d bound as an image lacks storage usage", tid); return VK_NULL_HANDLE; } memcpy(vk, SW_ID, 4); }
     if (b10_on()) {   // DM_VK_B10_AS_RGBA16: the format the view is made in, and the stand-in as a storage image (see b10_on)
         char who[96]; snprintf(who, sizeof who, "shader %s binding %s, texture ID %d", skey ? skey : "-", r->name, tid);
@@ -6459,7 +6459,7 @@ static void dispatch(const p_dispatch *dp) {
         uint8_t ck[8] = {0}; hexkey(cs->key, ck);
         if (pg_skipped(PG_COMPUTE, ck, NULL, cs->key, NULL)) return;   // (it crashed this driver at an earlier start: the dispatch left out, pso_guard.h)
         int pgs = pg_begin(PG_COMPUTE, ck, NULL); VkResult cr = vkCreateComputePipelines(g_dev, g_pcache, 1, &ci, NULL, &p); pg_end(pgs);
-        if (cr) { VLOG("[RED] compute pipeline %s failed", cs->key); return; }
+        if (cr) { VLOG("[RED] compute pipeline %s failed: VkResult %d", cs->key, (int)cr); return; }
         nvn_hm_put(&g_cps, &key, p); cs_record(cs); }   // (listed for the next start's prewarm: prewarm_compute)
     outside_pass();
     VkCommandBuffer cb = CB();
