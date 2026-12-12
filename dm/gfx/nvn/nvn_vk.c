@@ -2585,7 +2585,7 @@ static void hp_pass_begin(VkCommandBuffer cb, vtex *c0) {
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &ib); g_hp_sfresh = 0; }
     VkImageCopy ic = { { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { 0, 0, 0 }, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { 0, 0, 0 }, { c0->w, c0->h, 1 } };
     vkCmdCopyImage(cb, c0->img, VK_IMAGE_LAYOUT_GENERAL, g_hp_simg, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
-    vtex *Z = framegen_mode() == 1 && fg_depth_on() ? g_hp_Z : NULL;   // (depth guidance: ours only; Lossless Scaling takes pictures alone)
+    vtex *Z = (framegen_mode() == 1 || framegen_mode() == 3) && fg_depth_on() ? g_hp_Z : NULL;   // (depth guidance: ours; Lossless Scaling's head guard, nvn_lsfg.h ls_hud, reads it too)
     if (Z && Z->img && Z->samples == 1 && !Z->is3d && (Z->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) && (Z->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
         if (!g_hp_zimg || g_hp_zw != Z->w || g_hp_zh != Z->h || g_hp_zfmt != Z->fmt) {
             if (g_hp_zimg) { defer_add((dfr){ .kind = DF_IMAGE, .h.img = g_hp_zimg, .a = g_hp_za }); g_hp_zimg = VK_NULL_HANDLE; }
@@ -8539,6 +8539,12 @@ static void present_window_locked(vtex *x, const int crop[4]) {
             vkCmdCopyImage(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, ls ? ls->hud.img : g->hud.img, VK_IMAGE_LAYOUT_GENERAL, 1, &ic); }
         else vkCmdCopyImage(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, ls ? ls->c[p].img : g->c[p].img, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
         if (ls) {   // (its own barriers: the copy is made visible to its compute passes)
+            {   // head guard (nvn_lsfg.h ls_hud): the scene's depth copy; a new copy image is named once the device is idle
+                int zgen = g_hp_zimg ? g_hp_zgen : 0;
+                if (ls->zgen != zgen) { pthread_mutex_lock(&g_qmu); vkDeviceWaitIdle(g_dev); pthread_mutex_unlock(&g_qmu);
+                    int ok = ls_depth_src(ls, g_hp_zimg, g_hp_zfmt, g_hp_zfar1); ls->zgen = zgen;
+                    if (g_hp_zimg) VLOG("Lossless Scaling head guard: %s (%ux%u, format %d)", ok ? "depth on" : "the driver cannot sample that depth format: off", g_hp_zw, g_hp_zh, (int)g_hp_zfmt); }
+                ls->zrev = !g_hp_zfar1; ls->zfresh = hf && g_hp_zimg && g_hp_zseq == g_hp_scene_seq && g_hp_Z; }
             ls_ingest(ls, cb, p);
             if (FGE.have_prev) fgc_stat(&FGE.cut, cb, (int)sl, ls->c[p ^ 1].view, ls->c[p].view);   // (the two frames the pictures go between; read back for stills)
             if (gen) { for (int k = 0; k < npic; k++) ls_generate(ls, cb, npic, k);

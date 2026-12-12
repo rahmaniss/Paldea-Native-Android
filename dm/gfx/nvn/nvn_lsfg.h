@@ -63,6 +63,9 @@ typedef struct {
     // HUD-free (ls_hud, our own pass): hud the frame as shown, o the picture with its HUD back; hbase: the pipeline is there (else no HUD-free, nothing else lost)
     // work size (ls_setup_work): w x h is what the chain runs at, ow x oh the frame's own size (o, hud and sfull, the scene at the frame's size for the HUD rule)
     ls_img hud, o, sfull; uint32_t ow, oh; VkDescriptorSetLayout hdsl; VkPipelineLayout hpl; VkPipeline hpipe, hvar[4]; VkDescriptorPool hdp; VkDescriptorSet hds[2][LS_MAXGEN]; int hbase;
+    // head guard (ls_hud: the character's head / hair ghost fix): zv the scene depth's view (the caller's copy image), zon it is bound, zrev nearer = bigger depth, zfresh this frame's copy is valid,
+    //   zgen the caller's copy generation, h*: tuning read once from DM_LS_HEAD* (ls_head_push)
+    VkImageView zv; int zon, zrev, zfresh, zgen, hinit, hdis, hdbg; float hlim, hzone[4];
 } lsfg;
 static int ls_fail(lsfg *g, const char *why) { g->failed = 1; g->why = why; return 0; }
 
@@ -269,14 +272,15 @@ static VkPipeline ls_hud_pipe(lsfg *g, VkFormat u) {
 }
 // The HUD pass's layouts and sets (ls_base, once): 0 leaves HUD-free off, the rest runs as before
 static int ls_hud_base(lsfg *g) {
-    VkDevice dev = g->dev; VkDescriptorSetLayoutBinding b[4];
-    for (uint32_t i = 0; i < 4; i++) b[i] = (VkDescriptorSetLayoutBinding){ i, i < 3 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL };
-    VkDescriptorSetLayoutCreateInfo dli = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 4, .pBindings = b };
+    VkDevice dev = g->dev; VkDescriptorSetLayoutBinding b[5];   // 0 gen, 1 scene, 2 hud (samplers), 3 o (storage), 4 scene depth (sampler; the black texel when none)
+    for (uint32_t i = 0; i < 5; i++) b[i] = (VkDescriptorSetLayoutBinding){ i, i == 3 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL };
+    VkDescriptorSetLayoutCreateInfo dli = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 5, .pBindings = b };
     if (vkCreateDescriptorSetLayout(dev, &dli, NULL, &g->hdsl)) return 0;
-    VkPipelineLayoutCreateInfo pli = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &g->hdsl };
+    VkPushConstantRange hpr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 24 };   // head guard: lim, flags, zone x0 x1 y0 y1
+    VkPipelineLayoutCreateInfo pli = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &g->hdsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &hpr };
     if (vkCreatePipelineLayout(dev, &pli, NULL, &g->hpl)) return 0;
     // (the pipeline itself once the frame's format is known: ls_hud_pipe, one module per output format)
-    VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * LS_MAXGEN * 3 }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 * LS_MAXGEN } };
+    VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * LS_MAXGEN * 4 }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 * LS_MAXGEN } };
     VkDescriptorPoolCreateInfo dpi = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 2 * LS_MAXGEN, .poolSizeCount = 2, .pPoolSizes = ps };
     if (vkCreateDescriptorPool(dev, &dpi, NULL, &g->hdp)) return 0;
     for (int i = 0; i < 2; i++) for (int k = 0; k < LS_MAXGEN; k++) {
@@ -334,12 +338,34 @@ static int ls_base(lsfg *g) {
 // The HUD pass's sets for the images of this size: set [i][k] = picture k, the newest frame's scene (c[i]), the frame as shown → o
 static void ls_hud_write(lsfg *g) {
     for (int i = 0; i < 2; i++) for (int k = 0; k < LS_MAXGEN; k++) {
-        VkDescriptorImageInfo ii[4] = { { g->samp[LS_S_EDGE], g->m[k].view, VK_IMAGE_LAYOUT_GENERAL }, { g->samp[LS_S_EDGE], g->sfull.img ? g->sfull.view : g->c[i].view, VK_IMAGE_LAYOUT_GENERAL },
-                                        { g->samp[LS_S_EDGE], g->hud.view, VK_IMAGE_LAYOUT_GENERAL }, { VK_NULL_HANDLE, g->o.view, VK_IMAGE_LAYOUT_GENERAL } };
-        VkWriteDescriptorSet w[4];
-        for (uint32_t j = 0; j < 4; j++) w[j] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g->hds[i][k], .dstBinding = j, .descriptorCount = 1,
-            .descriptorType = j < 3 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &ii[j] };
-        vkUpdateDescriptorSets(g->dev, 4, w, 0, NULL); }
+        VkDescriptorImageInfo ii[5] = { { g->samp[LS_S_EDGE], g->m[k].view, VK_IMAGE_LAYOUT_GENERAL }, { g->samp[LS_S_EDGE], g->sfull.img ? g->sfull.view : g->c[i].view, VK_IMAGE_LAYOUT_GENERAL },
+                                        { g->samp[LS_S_EDGE], g->hud.view, VK_IMAGE_LAYOUT_GENERAL }, { VK_NULL_HANDLE, g->o.view, VK_IMAGE_LAYOUT_GENERAL },
+                                        { g->samp[LS_S_EDGE], g->zv ? g->zv : g->zero.view, VK_IMAGE_LAYOUT_GENERAL } };   // (no depth: the black texel, never read: flags bit 0 is off)
+        VkWriteDescriptorSet w[5];
+        for (uint32_t j = 0; j < 5; j++) w[j] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g->hds[i][k], .dstBinding = j, .descriptorCount = 1,
+            .descriptorType = j == 3 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii[j] };
+        vkUpdateDescriptorSets(g->dev, 5, w, 0, NULL); }
+}
+// Head guard: the scene's depth (the caller's copy image zimg, format zfmt, far1 = its far plane is at 1.0) as ls_hud's binding 4. The device must be idle (the sets are rewritten)
+static int ls_depth_src(lsfg *g, VkImage zimg, VkFormat zfmt, int far1) {
+    if (g->zv) { vkDestroyImageView(g->dev, g->zv, NULL); g->zv = VK_NULL_HANDLE; }
+    g->zon = 0; g->zrev = !far1;
+    if (zimg && g->hbase) {
+        VkImageViewCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = zimg, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = zfmt,
+            .subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 } };
+        if (!vkCreateImageView(g->dev, &vi, NULL, &g->zv)) g->zon = 1; else g->zv = VK_NULL_HANDLE; }
+    if (g->hpipe) ls_hud_write(g);
+    return g->zon;
+}
+// Head guard constants (once from the environment): DM_LS_HEAD=0 off, DM_LS_HEAD_MIN nearness floor (default 0.02), DM_LS_HEAD_ZONE=x0,x1,y0,y1 (screen fractions), DM_LS_HEAD_DEBUG=1 tints it red
+static void ls_head_push(lsfg *g, VkCommandBuffer cb) {
+    if (!g->hinit) { g->hinit = 1; const char *e;
+        g->hlim = (e = getenv("DM_LS_HEAD_MIN")) && atof(e) > 0 ? (float)atof(e) : 0.02f;
+        g->hzone[0] = 0.28f; g->hzone[1] = 0.72f; g->hzone[2] = 0.08f; g->hzone[3] = 0.85f;
+        if ((e = getenv("DM_LS_HEAD_ZONE"))) { float z[4]; if (sscanf(e, "%f,%f,%f,%f", &z[0], &z[1], &z[2], &z[3]) == 4) memcpy(g->hzone, z, sizeof z); }
+        g->hdbg = (e = getenv("DM_LS_HEAD_DEBUG")) && atoi(e); g->hdis = (e = getenv("DM_LS_HEAD")) && !atoi(e); }
+    struct { float lim; uint32_t flags; float z[4]; } pc = { g->hlim, (g->zon && g->zfresh && !g->hdis ? 1u : 0u) | (g->zrev ? 2u : 0u) | (g->hdbg ? 4u : 0u), { g->hzone[0], g->hzone[1], g->hzone[2], g->hzone[3] } };
+    vkCmdPushConstants(cb, g->hpl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
 }
 // Ready for frames of this format and size, the motion search at `flow` of the frame's size (0.25..1): 1, or 0 with g->why (g->failed: it cannot run at all, stop asking).
 // A new size, format or flow scale destroys the images: the device must be idle.
@@ -492,6 +518,7 @@ static void ls_hud(lsfg *g, VkCommandBuffer cb, int gen) {
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g->hpipe);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g->hpl, 0, 1, &g->hds[g->p][gen], 0, NULL);
+    ls_head_push(g, cb);
     vkCmdDispatch(cb, (g->ow + 7) / 8, (g->oh + 7) / 8, 1);
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
