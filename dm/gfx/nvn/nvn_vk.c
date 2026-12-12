@@ -8539,19 +8539,25 @@ static void present_window_locked(vtex *x, const int crop[4]) {
             vkCmdCopyImage(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, ls ? ls->hud.img : g->hud.img, VK_IMAGE_LAYOUT_GENERAL, 1, &ic); }
         else vkCmdCopyImage(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, ls ? ls->c[p].img : g->c[p].img, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
         if (ls) {   // (its own barriers: the copy is made visible to its compute passes)
+            int ha = 0;   // the head guard's own HUD pass, when HUD-free is off (below)
             {   // head guard (nvn_lsfg.h ls_hud): the scene's depth copy; a new copy image is named once the device is idle
                 int zgen = g_hp_zimg ? g_hp_zgen : 0;
                 if (ls->zgen != zgen) { pthread_mutex_lock(&g_qmu); vkDeviceWaitIdle(g_dev); pthread_mutex_unlock(&g_qmu);
                     int ok = ls_depth_src(ls, g_hp_zimg, g_hp_zfmt, g_hp_zfar1); ls->zgen = zgen;
                     if (g_hp_zimg) VLOG("Lossless Scaling head guard: %s (%ux%u, format %d)", ok ? "depth on" : "the driver cannot sample that depth format: off", g_hp_zw, g_hp_zh, (int)g_hp_zfmt); }
-                ls->zrev = !g_hp_zfar1; ls->zfresh = hf && g_hp_zimg && g_hp_zseq == g_hp_scene_seq && g_hp_Z; }
+                ls->zrev = !g_hp_zfar1; ls->zfresh = g_hp_zimg && g_hp_zseq == g_hp_scene_seq && g_hp_Z;
+                // HUD-free is off when the game's scene copy is not the shown frame's size (a 1920x1080 target cropped to 1280x720: hf_can). The same pass then runs for the head alone:
+                //   the frame as shown is copied into hud as well as into c[p], so scene and hud are the same and it puts no HUD back; only the head guard changes the picture
+                ha = !hf && gen && ls_hud_ok(ls) && ls->w == ls->ow && ls->h == ls->oh && ls->zon && ls->zfresh && !ls->hdis;
+                if (ha) { vkCmdCopyImage(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, ls->hud.img, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
+                    static int said_ha; if (!said_ha++) VLOG("Lossless Scaling head guard: its own pass (HUD-free is off here: the scene copy is %ux%u, the frame %dx%d)", (unsigned)g_hp_sw, (unsigned)g_hp_sh, cw, ch); } }
             ls_ingest(ls, cb, p);
             if (FGE.have_prev) fgc_stat(&FGE.cut, cb, (int)sl, ls->c[p ^ 1].view, ls->c[p].view);   // (the two frames the pictures go between; read back for stills)
             if (gen) { for (int k = 0; k < npic; k++) ls_generate(ls, cb, npic, k);
                 for (int k = 0; k < npic; k++) fgc_select(&FGE.cut, cb, (int)sl, k, ls->c[p].view, ls->m[k].view, ls->w, ls->h);   // (a cut: the newer frame instead)
                 if (FGE.qp) { vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, FGE.qp, sl * 2 + 1); FGE.q_live[sl] = 1; FGE.q_pics[sl] = npic; }
                 for (int k = 0; k < npic; k++) { ls_img *e = &ls->m[k];
-                    if (hf) { ls_hud(ls, cb, k); e = &ls->o; }   // (its HUD back on top; o is drawn here before the next picture's pass writes it)
+                    if (hf || ha) { ls_hud(ls, cb, k); e = &ls->o; }   // (its HUD back on top, or the head guard alone; o is drawn here before the next picture's pass writes it)
                     uint32_t ew = e == &ls->o ? ls->ow : ls->w, eh = e == &ls->o ? ls->oh : ls->h;   // (the work size: m is smaller than the frame, o is the frame's)
                     pres_src mid = { NULL, e->img, e->pview, ew, eh, 0, 0, (int32_t)ew, (int32_t)eh }; present_compose(cb, imgs[k], &mid, flip); } }
         } else {
