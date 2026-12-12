@@ -65,7 +65,7 @@ typedef struct {
     ls_img hud, o, sfull; uint32_t ow, oh; VkDescriptorSetLayout hdsl; VkPipelineLayout hpl; VkPipeline hpipe, hvar[4]; VkDescriptorPool hdp; VkDescriptorSet hds[2][LS_MAXGEN]; int hbase;
     // head guard (ls_hud: the character's head / hair ghost fix): zv the scene depth's view (the caller's copy image), zon it is bound, zrev nearer = bigger depth, zfresh this frame's copy is valid,
     //   zgen the caller's copy generation, h*: tuning read once from DM_LS_HEAD* (ls_head_push)
-    VkImageView zv; int zon, zrev, zfresh, zgen, hinit, hdis, hdbg; float hlim, hzone[4];
+    VkImageView zv; int zon, zrev, zfresh, zgen, hinit, hdis, hdbg; float hlim, hzone[4], zsx, zsy, hzs[2]; int hzsset;   // zsx/zsy: the share of the depth image the 3D render fills (the game's 3D render scale); hzs: DM_LS_HEAD_ZSCALE
 } lsfg;
 static int ls_fail(lsfg *g, const char *why) { g->failed = 1; g->why = why; return 0; }
 
@@ -276,7 +276,7 @@ static int ls_hud_base(lsfg *g) {
     for (uint32_t i = 0; i < 5; i++) b[i] = (VkDescriptorSetLayoutBinding){ i, i == 3 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL };
     VkDescriptorSetLayoutCreateInfo dli = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 5, .pBindings = b };
     if (vkCreateDescriptorSetLayout(dev, &dli, NULL, &g->hdsl)) return 0;
-    VkPushConstantRange hpr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 24 };   // head guard: lim, flags, zone x0 x1 y0 y1
+    VkPushConstantRange hpr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 32 };   // head guard: lim, flags, zone x0 x1 y0 y1, depth share x y
     VkPipelineLayoutCreateInfo pli = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &g->hdsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &hpr };
     if (vkCreatePipelineLayout(dev, &pli, NULL, &g->hpl)) return 0;
     // (the pipeline itself once the frame's format is known: ls_hud_pipe, one module per output format)
@@ -363,8 +363,10 @@ static void ls_head_push(lsfg *g, VkCommandBuffer cb) {
         g->hlim = (e = getenv("DM_LS_HEAD_MIN")) && atof(e) > 0 ? (float)atof(e) : 0.02f;
         g->hzone[0] = 0.28f; g->hzone[1] = 0.72f; g->hzone[2] = 0.08f; g->hzone[3] = 0.85f;
         if ((e = getenv("DM_LS_HEAD_ZONE"))) { float z[4]; if (sscanf(e, "%f,%f,%f,%f", &z[0], &z[1], &z[2], &z[3]) == 4) memcpy(g->hzone, z, sizeof z); }
-        g->hdbg = (e = getenv("DM_LS_HEAD_DEBUG")) && atoi(e); g->hdis = (e = getenv("DM_LS_HEAD")) && !atoi(e); }
-    struct { float lim; uint32_t flags; float z[4]; } pc = { g->hlim, (g->zon && g->zfresh && !g->hdis ? 1u : 0u) | (g->zrev ? 2u : 0u) | (g->hdbg ? 4u : 0u), { g->hzone[0], g->hzone[1], g->hzone[2], g->hzone[3] } };
+        g->hdbg = (e = getenv("DM_LS_HEAD_DEBUG")) && atoi(e); g->hdis = (e = getenv("DM_LS_HEAD")) && !atoi(e);
+        if ((e = getenv("DM_LS_HEAD_ZSCALE"))) { float a, b; int n = sscanf(e, "%f,%f", &a, &b); if (n >= 1 && a > 0.1f && a <= 1.0f) { g->hzs[0] = a; g->hzs[1] = n == 2 && b > 0.1f && b <= 1.0f ? b : a; g->hzsset = 1; } } }
+    struct { float lim; uint32_t flags; float z[4]; float s[2]; } pc = { g->hlim, (g->zon && g->zfresh && !g->hdis ? 1u : 0u) | (g->zrev ? 2u : 0u) | (g->hdbg ? 4u : 0u), { g->hzone[0], g->hzone[1], g->hzone[2], g->hzone[3] },
+        { g->hzsset ? g->hzs[0] : (g->zsx > 0.1f ? g->zsx : 1.0f), g->hzsset ? g->hzs[1] : (g->zsy > 0.1f ? g->zsy : 1.0f) } };
     vkCmdPushConstants(cb, g->hpl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
 }
 // Ready for frames of this format and size, the motion search at `flow` of the frame's size (0.25..1): 1, or 0 with g->why (g->failed: it cannot run at all, stop asking).

@@ -2539,15 +2539,15 @@ static int merge_on(void) { static int v = -1; if (v < 0) { const char *e = gete
 static int framegen_mode(void);
 enum { HP_N = 512 };
 // (z: the pass's depth target; zclr / zcd: it clears it, to what: the far plane, which tells which way round the game keeps depth)
-static struct { vtex *c0, *z; uint32_t draws; uint8_t rr, nr, zclr; float zcd; vtex *r[4]; } g_hp[HP_N]; static int g_hp_n;   // this frame's passes so far
-static struct { vtex *c0, *z; uint32_t draws; uint8_t rr, nr, zclr; float zcd; vtex *r[4]; int open; } g_hpc;               // the open pass
+static struct { vtex *c0, *z; uint32_t draws; uint8_t rr, nr, zclr; float zcd; vtex *r[4]; float vx1, vy1; } g_hp[HP_N]; static int g_hp_n;   // this frame's passes so far
+static struct { vtex *c0, *z; uint32_t draws; uint8_t rr, nr, zclr; float zcd; vtex *r[4]; int open; float vx1, vy1; } g_hpc;               // the open pass
 static uint64_t g_hp_seq;                       // presents so far (the frame number HUD-free uses: hle_nvn.c's g_frame_no is set from the game's thread)
 static vtex *g_hp_F; static int g_hp_k;         // learnt: the final image, and which pass drawing into it is the first HUD pass (1-based; 0: none)
 static int g_hp_count; static uint64_t g_hp_scene_seq;   // passes into F begun this frame; the frame the scene copy was made in (+1)
 static VkImage g_hp_simg; static vmalloc_t g_hp_sa; static uint32_t g_hp_sw, g_hp_sh; static VkFormat g_hp_sfmt; static int g_hp_sfresh;
 // Depth guidance (nvn_fgen.h fg_depth_src): the scene's depth, learnt with the split (the depth target of the last pass before the first HUD pass whose shape is the final
 //   image's: not a shadow map), copied with the scene; g_hp_zgen counts its copy images (the presenting side names a new one to frame generation), g_hp_zseq the frame copied
-static vtex *g_hp_Z; static int g_hp_zfar1;
+static vtex *g_hp_Z; static int g_hp_zfar1; static float g_hp_zshx, g_hp_zshy;   // (zsh: the share of Z the 3D render fills)
 static VkImage g_hp_zimg; static vmalloc_t g_hp_za; static uint32_t g_hp_zw, g_hp_zh; static VkFormat g_hp_zfmt; static VkImageAspectFlags g_hp_zasp; static int g_hp_zfresh, g_hp_zgen; static uint64_t g_hp_zseq;
 static int fg_depth_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_FRAMEGEN_DEPTH"); v = !(e && !strcmp(e, "0")); } return v; }
 static int hudfree_on(void) {
@@ -2559,11 +2559,13 @@ static void hp_read(vtex *x) {   // (sk_read: sampled, copied, loaded, shown)
     g_hpc.rr = 1; for (int i = 0; i < g_hpc.nr; i++) if (g_hpc.r[i] == x) return;
     if (g_hpc.nr < 4) g_hpc.r[g_hpc.nr++] = x;
 }
-static void hp_draw(void) { if (g_hpc.open) g_hpc.draws++; }
+// (vp: the draw's viewport x y w h; the far corner of the largest one a pass draws with is how much of its depth image the 3D render fills, the head guard's depth region)
+static void hp_draw(const float *vp) { if (!g_hpc.open) return; g_hpc.draws++;
+    if (vp) { float x1 = fmaxf(vp[0], vp[0] + vp[2]), y1 = fmaxf(vp[1], vp[1] + vp[3]); if (x1 > g_hpc.vx1) g_hpc.vx1 = x1; if (y1 > g_hpc.vy1) g_hpc.vy1 = y1; } }
 static void hp_pass_end(void) {
     if (!g_hpc.open) return; g_hpc.open = 0;
     if (g_hp_n < HP_N) { g_hp[g_hp_n].c0 = g_hpc.c0; g_hp[g_hp_n].draws = g_hpc.draws; g_hp[g_hp_n].rr = g_hpc.rr; g_hp[g_hp_n].nr = g_hpc.nr; memcpy(g_hp[g_hp_n].r, g_hpc.r, sizeof g_hpc.r);
-                         g_hp[g_hp_n].z = g_hpc.z; g_hp[g_hp_n].zclr = g_hpc.zclr; g_hp[g_hp_n].zcd = g_hpc.zcd; g_hp_n++; }
+                         g_hp[g_hp_n].z = g_hpc.z; g_hp[g_hp_n].zclr = g_hpc.zclr; g_hp[g_hp_n].zcd = g_hpc.zcd; g_hp[g_hp_n].vx1 = g_hpc.vx1; g_hp[g_hp_n].vy1 = g_hpc.vy1; g_hp_n++; }
 }
 static void sk_read(vtex *x); static void depth_read(vtex *x);   // (below: a read of an image, for the stores)
 // a game pass begins (after its barrier, before vkCmdBeginRendering): its first colour target noted; the learnt first HUD pass into the final image takes the scene copy first
@@ -2625,15 +2627,20 @@ static void hp_learn(vtex *shown) {
     {   // the scene's depth: the last depth target before the first HUD pass of the final image's shape and at least a quarter of its size, and which way round its depth is
         //   (what a pass clears it to is the far plane); unknown either way: none
         vtex *Z = NULL; int far1 = -1;
-        for (int i = (ik >= 0 ? ik : g_hp_n) - 1; i >= 0 && F && !Z; i--) { vtex *z = g_hp[i].z;
-            if (z && g_hp[i].draws && (uint64_t)z->w * 4 * z->h >= (uint64_t)F->w * F->h && fabs((double)z->w * F->h - (double)z->h * F->w) <= 0.02 * (double)z->w * F->h) Z = z; }
+        int lsm = framegen_mode() == 3;   // (Lossless Scaling's head guard: the largest candidate, the one the 3D scene is drawn in; a half-size one after it is an effects pass. Ours: the last, as before)
+        for (int i = (ik >= 0 ? ik : g_hp_n) - 1; i >= 0 && F && (lsm || !Z); i--) { vtex *z = g_hp[i].z;
+            if (z && g_hp[i].draws && (uint64_t)z->w * 4 * z->h >= (uint64_t)F->w * F->h && fabs((double)z->w * F->h - (double)z->h * F->w) <= 0.02 * (double)z->w * F->h
+                && (!Z || (uint64_t)z->w * z->h > (uint64_t)Z->w * Z->h)) Z = z; }
         for (int i = 0; i < g_hp_n && Z; i++) if (g_hp[i].z == Z && g_hp[i].zclr) far1 = g_hp[i].zcd > 0.5f;
         if (Z && far1 < 0 && Z == g_hp_Z) far1 = g_hp_zfar1;   // (cleared in an earlier frame only: as learnt then)
         if (far1 < 0) Z = NULL;
         if (Z != g_hp_Z || (Z && far1 != g_hp_zfar1)) { static int said; if (said < 8) { said++;
             if (Z) VLOG("frame generation, depth guidance: the scene's depth %ux%u (format %d), its far plane at %d", Z->w, Z->h, (int)Z->fmt, far1);
             else VLOG("frame generation, depth guidance: no scene depth found (pictures without it)"); } }
-        g_hp_Z = Z; if (Z) g_hp_zfar1 = far1; }
+        g_hp_Z = Z; if (Z) g_hp_zfar1 = far1;
+        g_hp_zshx = g_hp_zshy = 0;   // (how much of Z the 3D render fills, from the viewports the passes on it drew with: 0 unknown)
+        if (Z) { float vx = 0, vy = 0; for (int i = 0; i < g_hp_n; i++) if (g_hp[i].z == Z) { if (g_hp[i].vx1 > vx) vx = g_hp[i].vx1; if (g_hp[i].vy1 > vy) vy = g_hp[i].vy1; }
+            if (vx > 8 && vy > 8) { g_hp_zshx = fminf(1.0f, vx / (float)Z->w); g_hp_zshy = fminf(1.0f, vy / (float)Z->h); } } }
     if (F != g_hp_F || k != g_hp_k) { static int said; if (said < 12) { said++; VLOG("frame generation, HUD-free: the final image %ux%u, the HUD from its %d%s pass drawing into it%s", F ? F->w : 0, F ? F->h : 0, k,
                                                                                    k == 1 ? "st" : k == 2 ? "nd" : k == 3 ? "rd" : "th", k ? "" : " (none found: the frame as it is)"); } }
     g_hp_F = F; g_hp_k = k; g_hp_n = 0; g_hp_count = 0; g_hp_seq++;
@@ -7068,8 +7075,8 @@ void mtl_exec(const uint8_t *p) {
                 if (c->stencil_mask) { R.clear_s = 1; R.cs = (uint32_t)c->stencil; }
                 break;
             }
-            case OP_DRAW: draw((const p_draw *)a, NULL); g_stat_draws++; fgr_draw(); hp_draw(); sub_split(); break;
-            case OP_DRAW_IDX: draw(NULL, (const p_draw_idx *)a); g_stat_draws++; fgr_draw(); hp_draw(); sub_split(); break;
+            case OP_DRAW: draw((const p_draw *)a, NULL); g_stat_draws++; fgr_draw(); hp_draw(S.has_vp ? S.vp[0] : NULL); sub_split(); break;
+            case OP_DRAW_IDX: draw(NULL, (const p_draw_idx *)a); g_stat_draws++; fgr_draw(); hp_draw(S.has_vp ? S.vp[0] : NULL); sub_split(); break;
             case OP_COPY_B2T: copy_b2t((const p_copy_b2t *)a, 0); break;
             case OP_COPY_T2B: copy_b2t((const p_copy_b2t *)a, 1); break;
             case OP_COPY_T2T: copy_t2t((const p_copy_t2t *)a); break;
@@ -8546,6 +8553,10 @@ static void present_window_locked(vtex *x, const int crop[4]) {
                     int ok = ls_depth_src(ls, g_hp_zimg, g_hp_zfmt, g_hp_zfar1); ls->zgen = zgen;
                     if (g_hp_zimg) VLOG("Lossless Scaling head guard: %s (%ux%u, format %d)", ok ? "depth on" : "the driver cannot sample that depth format: off", g_hp_zw, g_hp_zh, (int)g_hp_zfmt); }
                 ls->zrev = !g_hp_zfar1; ls->zfresh = g_hp_zimg && g_hp_zseq == g_hp_scene_seq && g_hp_Z;
+                {   // the 3D scene fills only the top left of its depth image (the game's 3D render scale, a different one a side): the share the head guard reads. From the viewports
+                    //   its passes drew with; else the scale the game reports (1 where unknown)
+                    float s = dm_scene_scale ? dm_scene_scale() : 1.0f; if (!(s >= 0.3f && s <= 1.0f)) s = 1.0f;
+                    ls->zsx = g_hp_zshx > 0.1f ? g_hp_zshx : s; ls->zsy = g_hp_zshy > 0.1f ? g_hp_zshy : s; }
                 // HUD-free is off when the game's scene copy is not the shown frame's size (a 1920x1080 target cropped to 1280x720: hf_can). The same pass then runs for the head alone:
                 //   the frame as shown is copied into hud as well as into c[p], so scene and hud are the same and it puts no HUD back; only the head guard changes the picture
                 ha = !hf && gen && ls_hud_ok(ls) && ls->w == ls->ow && ls->h == ls->oh && ls->zon && ls->zfresh && !ls->hdis;
