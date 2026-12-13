@@ -3878,6 +3878,68 @@ static void gbias_decide(void) {
 // Prewarm's lookups (the shipped pipeline lists name shaders the game builds in memory, not in this player's pack until the game hands them over): a missing one
 //   is counted in prewarm's summary line, not a [RED] each (a Shield report: 23 "SPIR-V missing" warnings, all prewarm's, none drawn without)
 static __thread int g_sh_quiet;
+// A size query on a texture slot 32-39 that the host would read from the texture table, where the game's handle is the image bound in slot 0-7 (the c2 word the two share,
+//   Peanuts' tex_slot_h): the translator numbered a RWTexture3D's GetDimensions as a 2D combined texture (cp_t_tcb_48, slot 32; the DQ7 volumetric lightmap merge's indirection
+//   patch, 7b958a7b21e72801) and the replay bound whatever the game had left in texture slot 32, often the 1x1 dummy, so only thread (0, 0, 0) wrote. The queries are rewritten here
+//   to ask the image variable of slot (tex slot - 32): OpLoad of the image, OpImageQuerySize (a vector of 3), the OpImage / lod dropped as OpNop (same length, no id changes).
+//   Only where the texture variable is used by nothing but those queries, the image is 3D and the texture 2D: any other use leaves the shader as it was. Returns the queries rewritten.
+static int spv_sizeq_as_image(uint32_t *c, size_t nw, const char *tname, const char *iname) {
+    if (nw < 6 || c[0] != 0x07230203u || c[3] == 0 || c[3] > (1u << 22)) return 0;
+    uint32_t bound = c[3], tvar = 0, ivar = 0;
+    for (size_t i = 5; i < nw;) {   // names
+        uint32_t op = c[i] & 0xffff, wc = c[i] >> 16; if (!wc || i + wc > nw) return 0;
+        if (op == 5 && wc >= 3) { const char *s = (const char *)&c[i + 2]; size_t mx = (size_t)(wc - 2) * 4;
+            if (strnlen(s, mx) < mx) { if (!strcmp(s, tname)) tvar = c[i + 1]; if (!strcmp(s, iname)) ivar = c[i + 1]; } }
+        i += wc; }
+    if (!tvar || !ivar || tvar >= bound || ivar >= bound) return 0;
+    size_t *def = calloc(bound, sizeof *def); if (!def) return 0;   // (instruction index + 1 of the types and variables)
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = c[i] & 0xffff, wc = c[i] >> 16;
+        if ((op == 21 || op == 23 || op == 25 || op == 27 || op == 32) && wc >= 2 && c[i + 1] < bound) def[c[i + 1]] = i + 1;
+        else if (op == 59 && wc >= 3 && c[i + 2] < bound) def[c[i + 2]] = i + 1;
+        i += wc; }
+    int n = 0; uint32_t itype = 0, v3 = 0;
+    uint32_t loads[16], nl = 0; size_t li[16];   // the OpLoads of the texture variable: their results, instruction, and the OpImage result of each
+    uint32_t imgs[16], iload[16], ni = 0; size_t ii[16];   // the OpImage results (and the load each came from)
+    size_t qi[16]; uint32_t qimg[16], nq = 0;
+    #define DEFI(id) ((id) < bound && def[id] ? def[id] - 1 : (size_t)-1)
+    { size_t v = DEFI(ivar), t = DEFI(tvar); if (v == (size_t)-1 || t == (size_t)-1 || (c[v] & 0xffff) != 59 || (c[t] & 0xffff) != 59) goto out;
+      size_t p = DEFI(c[v + 1]), q = DEFI(c[t + 1]); if (p == (size_t)-1 || q == (size_t)-1 || (c[p] & 0xffff) != 32 || (c[q] & 0xffff) != 32) goto out;
+      size_t im = DEFI(c[p + 3]), sm = DEFI(c[q + 3]); if (im == (size_t)-1 || sm == (size_t)-1 || (c[im] & 0xffff) != 25 || (c[sm] & 0xffff) != 27) goto out;
+      size_t ti = DEFI(c[sm + 2]); if (ti == (size_t)-1 || (c[ti] & 0xffff) != 25) goto out;
+      // image: 3D (dim 2), not arrayed / multisampled, storage (sampled 2); texture: 2D (dim 1), not arrayed / multisampled
+      if (c[im + 3] != 2 || c[im + 5] != 0 || c[im + 6] != 0 || c[im + 7] != 2) goto out;
+      if (c[ti + 3] != 1 || c[ti + 5] != 0 || c[ti + 6] != 0) goto out;
+      itype = c[p + 3]; }
+    for (size_t i = 5; i < nw;) {   // the loads of the texture, their OpImage, the lod queries of those
+        uint32_t op = c[i] & 0xffff, wc = c[i] >> 16;
+        if (op == 61 && wc == 4 && c[i + 3] == tvar) { if (nl >= 16) goto out; loads[nl] = c[i + 2]; li[nl] = i; nl++; }
+        else if (op == 100 && wc == 4) { for (uint32_t k = 0; k < nl; k++) if (c[i + 3] == loads[k]) { if (ni >= 16) goto out; imgs[ni] = c[i + 2]; iload[ni] = loads[k]; ii[ni] = i; ni++; } }
+        else if (op == 103 && wc == 5) { for (uint32_t k = 0; k < ni; k++) if (c[i + 3] == imgs[k]) { if (nq >= 16) goto out; qi[nq] = i; qimg[nq] = k; nq++; } }
+        i += wc; }
+    if (!nq || nl != ni) goto out;   // (a load not read through an OpImage, or no query: not this pattern)
+    for (size_t i = 5, fn = 0; i < nw;) {   // the texture variable, its loads and the OpImage results used by nothing else (only inside functions: before them the other words may be literals)
+        uint32_t op = c[i] & 0xffff, wc = c[i] >> 16; if (op == 54) fn = 1;
+        for (uint32_t k = 1; k < wc; k++) { uint32_t w = c[i + k];
+            if (w == tvar && !(fn ? (op == 61 && k == 3) : (op == 5 || op == 71 || (op == 59 && k == 2)))) goto out;
+            if (!fn) continue;
+            for (uint32_t m = 0; m < nl; m++) if (w == loads[m] && !((op == 61 && k == 2) || (op == 100 && k == 3))) goto out;
+            for (uint32_t m = 0; m < ni; m++) if (w == imgs[m] && !((op == 100 && k == 2) || (op == 103 && k == 3))) goto out; }
+        i += wc; }
+    for (uint32_t k = 0; k < nq; k++) {   // each query's result is a vector of 2 ints: the vector of 3 of the same int
+        size_t v = DEFI(c[qi[k] + 1]); if (v == (size_t)-1 || (c[v] & 0xffff) != 23 || c[v + 3] != 2) goto out;
+        uint32_t comp = c[v + 2], f = 0;
+        for (size_t i = 5; i < nw;) { uint32_t op = c[i] & 0xffff, wc = c[i] >> 16; if (op == 23 && wc == 4 && c[i + 2] == comp && c[i + 3] == 3) { f = c[i + 1]; break; } i += wc; }
+        if (!f || (v3 && v3 != f)) goto out;
+        v3 = f; }
+    for (uint32_t k = 0; k < nl; k++) { c[li[k] + 1] = itype; c[li[k] + 3] = ivar; }   // OpLoad the image variable
+    for (uint32_t k = 0; k < ni; k++) for (uint32_t w = 0; w < 4; w++) c[ii[k] + w] = 0x00010000u;   // the OpImage: OpNop
+    for (uint32_t k = 0; k < nq; k++) { size_t i = qi[k]; c[i] = (4u << 16) | 104u; c[i + 1] = v3; c[i + 3] = iload[qimg[k]]; c[i + 4] = 0x00010000u; n++; }   // OpImageQuerySize
+out:
+    #undef DEFI
+    free(def); return n;
+}
+
 static vshader *shader_load(const uint8_t key[8], int st, const char *live) {
     char hex[17]; for (int i = 0; i < 8; i++) sprintf(hex + 2 * i, "%02x", key[i]);
     char p[1200]; size_t ns = 0, nr = 0, ngl = 0; uint32_t *code = NULL, *glcode = NULL; char *meta = NULL;
@@ -3950,6 +4012,15 @@ static vshader *shader_load(const uint8_t key[8], int st, const char *live) {
     }
     if (c1n || 1) c1_store(s, c1 ? c1 : (const uint8_t *)"", c1n);
     free(c1); free(meta);
+    // a size query on texture slot 32-39 that the game's handle gives as the image bound in slot 0-7 (the c2 word they share): asked of that image (spv_sizeq_as_image)
+    for (int bq = 0; bq < nb; bq++) {   // (b, nb: the reflection read above)
+        if (strcmp(b[bq].kind, "tex") || b[bq].reg < 32 || b[bq].reg >= 40) continue;
+        for (int bi = 0; bi < nb; bi++) {
+            if (strcmp(b[bi].kind, "img") || b[bi].reg != b[bq].reg - 32) continue;
+            int nrw = spv_sizeq_as_image(code, ns / 4, b[bq].name, b[bi].name);
+            if (nrw) { static int said_sq; if (said_sq++ < 8) VLOG("shader %s: %d size quer%s on texture %s (slot %d) now asked of image %s (slot %d)", hex, nrw, nrw == 1 ? "y" : "ies", b[bq].name, b[bq].reg, b[bi].name, b[bi].reg); }
+        }
+    }
     if (s->shift) spv_rebind(code, ns / 4, s->shift);
     ns = spv_strip_unused(code, ns / 4) * 4;   // capabilities declared but unused (Float64, fragment interlock): strict drivers refuse or mis-handle them
     ns = spv_strip_clipcull(code, ns / 4) * 4;   // unused ClipDistance[8] + CullDistance[1]: over the limit of 8 (VUID-RuntimeSpirv-00710), CullDistance optional
