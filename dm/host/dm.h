@@ -129,3 +129,7 @@ void dm_gfx_enter(void); void dm_gfx_leave(void);   // hle_nvn.c: the gate dm_gf
 void dm_gfx_shot_at(long k, const char *path);
 void dm_shot_written(const char *path, int ok);   // The graphics side finished writing a screenshot to disk (diag.c: DM_TICK_HOLD=E:SHOT unfreezes on this)
 void dm_host_shutdown(const char *why);   // Graceful exit (crash.c): stop background threads and audio, drain graphics, then _exit(0); used by SIGTERM and the iOS App termination callback   // graphics side: screenshot of the k-th frame after the current presented frame (nvn_mtl.m)
+// cpu_big.c: every thread of the process on the big cores (Android: CPUs 4-7; DM_BIG_CPUS=<hex mask>, DM_CPU_BIG=off), kept there when the framework moves the app between cpusets
+void dm_pin_big(void);     // the calling thread, at its start
+void dm_big_start(void);   // the supervisor thread (once; later calls do nothing)
+void dm_big_kick(void);    // the app changed state: look at every thread now and every 40 ms for half a second

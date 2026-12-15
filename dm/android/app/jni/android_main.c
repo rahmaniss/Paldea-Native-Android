@@ -40,6 +40,7 @@
 #include "front.h"
 #include "game_profile.h"
 #include "nvn_ovl.h"   // dm_aspect_mode (the in-game menu's picture setting)
+void dm_pin_big(void); void dm_big_start(void); void dm_big_kick(void);   // dm/host/cpu_big.c: every thread on the big cores, kept there (dm.h is not included here: it declares Elf64_* types of its own and this file includes <link.h>)
 
 int dm_main(int argc, char **argv);   // dm/host/main.c built with -Dmain=dm_main
 void dm_focus_set(int st);
@@ -2183,18 +2184,19 @@ __attribute__((weak)) void nvn_vk_heap_alive(void);   // nvn_vk.c: the dma-buf h
 __attribute__((weak)) void nvn_vk_window_term(void);   // releases the swapchain while the window still exists (nvn_vk.c)   // the pipeline cache file (nvn_vk.c), written when the app goes to the background
 static void on_cmd(struct android_app *app, int32_t cmd) {
     switch (cmd) {
-        case APP_CMD_INIT_WINDOW: atomic_store(&g_window, app->window); immersive(); host_start(); window_rate(app->window); break;   // (after host_start: env.txt and the Auto settings decide the rate)
+        case APP_CMD_INIT_WINDOW: dm_big_kick(); atomic_store(&g_window, app->window); immersive(); host_start(); window_rate(app->window); break;   // (after host_start: env.txt and the Auto settings decide the rate)
         case APP_CMD_TERM_WINDOW: atomic_store(&g_window, NULL); if (g_started && nvn_vk_window_term) nvn_vk_window_term(); break;
-        case APP_CMD_GAINED_FOCUS: immersive(); if (g_started) { dm_focus_set(1); dm_audio_suspend(0); } break;
+        case APP_CMD_GAINED_FOCUS: dm_big_kick(); immersive(); if (g_started) { dm_focus_set(1); dm_audio_suspend(0); } break;
         // In the background (recents, home, another app) the game keeps running with its sound, as a Switch game does under the HOME menu with a suspend-free
         //   setting: it is not told it lost focus (it would pause itself), and frames are simply not shown while there is no window. DM_BACKGROUND=off pauses it as before
         case APP_CMD_LOST_FOCUS: touch_ui_release(); if (g_started && !bg_play()) { dm_focus_set(2); } break;
         case APP_CMD_PAUSE: touch_ui_release(); if (g_started && nvn_vk_heap_alive) nvn_vk_heap_alive(); if (g_started) { if (!bg_play()) { dm_focus_set(3); dm_audio_suspend(1); } if (nvn_vk_cache_save) nvn_vk_cache_save(); } break;
-        case APP_CMD_RESUME: if (g_started) { dm_focus_set(1); dm_audio_suspend(0); swapin_start(); } break;
+        case APP_CMD_RESUME: dm_big_kick(); if (g_started) { dm_focus_set(1); dm_audio_suspend(0); swapin_start(); } break;
     }
 }
 void android_main(struct android_app *app) {
     g_app = app; app->onAppCmd = on_cmd; app->onInputEvent = on_input;
+    dm_pin_big(); dm_big_start();   // (this thread and every thread it starts on the big cores; the supervisor keeps them there)
     ANativeActivity_setWindowFlags(app->activity, AWINDOW_FLAG_KEEP_SCREEN_ON | AWINDOW_FLAG_FULLSCREEN, 0);
     touch_ui_init(app->activity);
     for (;;) {

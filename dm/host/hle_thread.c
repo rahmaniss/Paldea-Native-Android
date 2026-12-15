@@ -337,6 +337,7 @@ void dm_thread_names_refresh(void) {
 }
 static void *thread_main(void *p) {
     thr_t *t = p;
+    dm_pin_big();   // (the big cores only: cpu_big.c)
     pthread_setspecific(g_keythr, t);
     pthread_set_qos_class_self_np(prio_qos(t->prio), 0);
     qos_class_t qc = QOS_CLASS_UNSPECIFIED; int rp = 0;
@@ -448,6 +449,7 @@ static void ctx_fill(const thr_t *t, hz_ctx_t *o) {   // holding G, t is stopped
 
 // Register the main thread and return its handle (passed to nnosInitialize as the main thread handle)
 uint32_t svc_thread_main_init(void) {
+    dm_pin_big(); dm_big_start();   // (the big cores only, and kept there: cpu_big.c)
     pthread_key_create(&g_keythr, NULL);
     qos_map_init();
     { const char *e = getenv("DM_SVC_STATS"); g_ss_on = e && atoi(e) > 0; if (g_ss_on) LOG("DM_SVC_STATS=1: lock and wait SVC counts, time to take the SVC lock and wake latency, a line every 10 s"); }
