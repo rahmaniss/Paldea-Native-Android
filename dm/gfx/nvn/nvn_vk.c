@@ -1571,7 +1571,7 @@ typedef struct { VkBuffer buf; vmalloc_t a; uint8_t *map; VkDeviceSize used, siz
 // (ra / box: the part of the target the pass's contents can write, seg_area: ra 0 unknown (the whole target), 1 known and nothing yet, 2 known: box)
 // (dsk / dsw / dst: a game pass that pass_end closed knows whether it wrote its depth / stencil attachment (P.dwrote / swrote, a clear by load op included) and whether
 //   a draw in it tested either (P.dtest); dsk 0: not known (our own passes, a pass closed elsewhere), taken as written and tested: seg_record_prim's NONE ops)
-typedef struct { int pass, fgp; VkCommandBuffer cb; VkRenderingInfo ri; VkRenderingAttachmentInfo ca[8], da, sa; uint32_t cf[8], dsfmt, samples, work; int ra; VkRect2D box; uint8_t dsk, dsw, dst; } seg_t;
+typedef struct { int pass, fgp; VkCommandBuffer cb; VkRenderingInfo ri; VkRenderingAttachmentInfo ca[8], da, sa; uint32_t cf[8], dsfmt, samples, work; int ra; VkRect2D box; uint8_t dsk, dsw, dst, seff; uint32_t nd; } seg_t;
 typedef struct {
     VkCommandPool pool; VkCommandBuffer cb, ucb; int ucb_open; uint64_t fence;
     VkCommandBuffer prim; VkCommandBuffer *sec; int nsec, csec; int dec; seg_t *seg; int nseg, cseg; seg_t cur;   // (the held frame's pieces: above; prim the submission's own primary)
@@ -2088,6 +2088,21 @@ static void seg_area_note(VkCommandBuffer cb, VkRect2D r) {
     if ((int64_t)r.offset.x + r.extent.width > x1) x1 = (int64_t)r.offset.x + r.extent.width;
     if ((int64_t)r.offset.y + r.extent.height > y1) y1 = (int64_t)r.offset.y + r.extent.height;
     g->box = (VkRect2D){ { x0, y0 }, { (uint32_t)(x1 - x0), (uint32_t)(y1 - y0) } };
+}
+// ---- a held frame's dead and empty passes (DM_VK_DEAD_PASS=0 / DM_VK_EMPTY_PASS=0: as before) ----
+// dead: every attachment of the pass (or run of merged passes) ends up DONT_CARE / NONE after seg_decide and nothing in it writes anything else (no storage buffer or image writes,
+//   no resolve): its draws are recorded but the pass is not begun, so it costs nothing on the GPU. empty: no draw and no clear in the pass: what it loads and does not store is
+//   not loaded, what it loads and stores unchanged is neither loaded nor stored (load / store op NONE)
+static int env_on_(const char *n) { const char *e = getenv(n); return !(e && *e == '0'); }
+static int dead_pass_on(void) { static int v = -1; if (v < 0) v = env_on_("DM_VK_DEAD_PASS"); return v; }
+static int empty_pass_on(void) { static int v = -1; if (v < 0) v = env_on_("DM_VK_EMPTY_PASS"); return v; }
+static void seg_work_note(VkCommandBuffer cb) {   // a draw or a clear recorded in the open held pass
+    if (!g_sub || !g_sub->dec || !g_seg_in || cb != g_sub->cb) return;
+    g_sub->cur.nd++;
+}
+static void seg_side_note(void) {   // the open held pass has a shader that writes a storage buffer or image
+    if (!g_sub || !g_sub->dec || !g_seg_in) return;
+    g_sub->cur.seff = 1;
 }
 // The render area for passes i..last (step 2: one run as one, seg_record_prim) of s, all on the same targets: their boxes' union rounded out to RA_ALIGN and kept
 //   inside the target; the whole target when any of them is unknown, or drew nothing (an empty pass keeps what it did before: nothing to gain)
@@ -6074,6 +6089,7 @@ static void push_stage_h(vshader *s, int st, VkPipelineBindPoint bp, VkPipelineL
     if (!held) pthread_mutex_lock(&g_rmu);
     for (int i = 0; i < s->nres; i++) {
         const spv_res *r = &s->res[i]; const vres_how *h = &s->how[i];
+        if ((r->kind == SPV_RES_SSBO && h->rw) || (r->kind == SPV_RES_IMG && s->img_writes)) seg_side_note();
         w[nw] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = r->binding + s->shift, .descriptorCount = 1, .descriptorType = desc_type(r->kind) };
         if (r->count > 1) RED_ONCE(28, "shader %s: array binding %s (%u) gets its first element only", s->key, r->name, r->count);
         switch (r->kind) {
@@ -6377,6 +6393,7 @@ static void draw_(const p_draw *dw, const p_draw_idx *di, uint64_t *mark) {
         if (x1 <= x0 || y1 <= y0) return; sc = (VkRect2D){{(int32_t)x0, (int32_t)y0}, {(uint32_t)(x1 - x0), (uint32_t)(y1 - y0)}}; }
     SH_SEND(SH_SC, SH.sc.offset.x == sc.offset.x && SH.sc.offset.y == sc.offset.y && SH.sc.extent.width == sc.extent.width && SH.sc.extent.height == sc.extent.height, SH.sc = sc,
             vkCmdSetScissor(cb, 0, 1, &sc));
+    seg_work_note(cb);
     seg_area_note(cb, sc);   // (a held pass's area: the scissors its draws use, the game's scaled one in Sword / Shield's scene passes; noted whether or not the shadow
                              //   left the call out, since a call left out sets the same scissor the pass already has)
     if (g_mw_px) mw_draw_rect(vx, vy, vw, vh, &sc);   // (the white-screen check: the part of the lit target this draw covers)
@@ -7010,6 +7027,7 @@ static void clear_in_pass(int color_index, const VkClearValue *v, VkImageAspectF
         if (x1 <= x0 || y1 <= y0) return; rc = (VkRect2D){{(int32_t)x0, (int32_t)y0}, {(uint32_t)(x1 - x0), (uint32_t)(y1 - y0)}}; }
     if (P.layers > 1 && (asp & VK_IMAGE_ASPECT_COLOR_BIT) && clear_by_pass() && clear_slice_by_pass(color_index, v, rc)) return;
     VkClearRect cr = { rc, 0, 1 };
+    seg_work_note(CB());
     seg_area_note(CB(), rc);   // (inside the held pass's area: VUID-vkCmdClearAttachments-pRects-00016)
     vkCmdClearAttachments(CB(), 1, &a, 1, &cr);
 }
@@ -8838,6 +8856,39 @@ static void ds_none(sub_t *s, int i, int last) {
     for (int k = 0; k < 2; k++) if (a[k]) a[k]->loadOp = VK_ATTACHMENT_LOAD_OP_NONE_EXT;
     g_dsn_load++;
 }
+static int seg_dead(const sub_t *s, int i, int last) {   // caller holds g_fgrmu; stores decided (seg_decide), the run's stores copied to its first pass
+    const seg_t *g = &s->seg[i];
+    if (!dead_pass_on() || g->fgp < 0 || g->fgp >= g_fgr.np || g_fgr.overflow) return 0;
+    for (int j = i; j <= last; j += 2) if (s->seg[j].seff) return 0;
+    int n = 0;
+    for (int t = 0; t < 8; t++) { const VkRenderingAttachmentInfo *a = &g->ca[t]; if (!a->imageView) continue;
+        if (a->storeOp == VK_ATTACHMENT_STORE_OP_STORE || a->resolveImageView || a->resolveMode) return 0;
+        n++; }
+    const VkRenderingAttachmentInfo *ds[2] = { g->ri.pDepthAttachment ? &g->da : NULL, g->ri.pStencilAttachment ? &g->sa : NULL };
+    for (int k = 0; k < 2; k++) if (ds[k] && ds[k]->imageView) {
+        if (ds[k]->storeOp == VK_ATTACHMENT_STORE_OP_STORE || ds[k]->resolveImageView || ds[k]->resolveMode) return 0;
+        n++; }
+    return n > 0;
+}
+static void seg_empty(seg_t *g) {   // a pass of one with no draw, no clear and no side effect: its loads and stores that change nothing are left out
+    VkRenderingAttachmentInfo *c[8]; int nc = 0;
+    for (int t = 0; t < 8; t++) if (g->ca[t].imageView) { if (g->ca[t].resolveImageView || g->ca[t].resolveMode) return; c[nc++] = &g->ca[t]; }
+    VkRenderingAttachmentInfo *d[2] = { g->ri.pDepthAttachment && g->da.imageView ? &g->da : NULL, g->ri.pStencilAttachment && g->sa.imageView ? &g->sa : NULL };
+    for (int k = 0; k < 2; k++) if (d[k] && (d[k]->resolveImageView || d[k]->resolveMode)) return;
+    int none_ok = g_dynren && g_load_none && g_store_none;
+    for (int k = 0; k < nc; k++) { VkRenderingAttachmentInfo *a = c[k];
+        if (a->loadOp != VK_ATTACHMENT_LOAD_OP_LOAD) continue;
+        if (a->storeOp != VK_ATTACHMENT_STORE_OP_STORE) a->loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        else if (none_ok) { a->loadOp = VK_ATTACHMENT_LOAD_OP_NONE_EXT; a->storeOp = VK_ATTACHMENT_STORE_OP_NONE; } }
+    int nd_ = 0, all_dead = 1, all_pass = 1;   // depth and stencil are one packed image: both aspects get the same treatment, or none
+    for (int k = 0; k < 2; k++) if (d[k]) { nd_++;
+        if (d[k]->loadOp != VK_ATTACHMENT_LOAD_OP_LOAD) { all_dead = all_pass = 0; continue; }
+        if (d[k]->storeOp == VK_ATTACHMENT_STORE_OP_STORE) all_dead = 0; else all_pass = 0; }
+    if (!nd_) return;
+    for (int k = 0; k < 2; k++) if (d[k]) {
+        if (all_dead) d[k]->loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        else if (all_pass && none_ok) { d[k]->loadOp = VK_ATTACHMENT_LOAD_OP_NONE_EXT; d[k]->storeOp = VK_ATTACHMENT_STORE_OP_NONE; } }
+}
 // At the flush (caller holds g_cmu): the submission's primary runs its pieces in order, each pass begun and ended around its secondary with the stores decided now
 static void seg_record_prim(sub_t *s) {
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
@@ -8852,7 +8903,9 @@ static void seg_record_prim(sub_t *s) {
         seg_t *e = &s->seg[last];
         for (int t = 0; t < 8; t++) g->ca[t].storeOp = e->ca[t].storeOp;
         g->da.storeOp = e->da.storeOp; g->sa.storeOp = e->sa.storeOp;
+        if (seg_dead(s, i, last)) { i = last; continue; }   // (its contents are never executed)
         ds_none(s, i, last);   // (fix C: depth / stencil none of these passes wrote)
+        if (i == last && empty_pass_on() && !g->nd && !g->seff) seg_empty(g);
         g->ri.pColorAttachments = g->ca; g->ri.pDepthAttachment = g->ri.pDepthAttachment ? &g->da : NULL; g->ri.pStencilAttachment = g->ri.pStencilAttachment ? &g->sa : NULL;
         g->ri.flags |= VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
         VkRect2D ra = seg_area(s, i, last); const VkRect2D *fa = &g->ri.renderArea;   // (the part of the targets these passes' draws reach)
